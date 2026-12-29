@@ -28,12 +28,194 @@ using namespace Windows::Gaming::Input;
 static constexpr float TAU = 6.28318530717958647692f;
 
 // ---------------------------------------------------------------------------
-// Configuration (automatically read/updated in impulse.ini next to the mod)
+// Weapon classes & per-class trigger profiles (hashes from build 1.0.2.1)
+// ---------------------------------------------------------------------------
+enum class WeaponClass : uint8_t {
+    Unarmed = 0,
+    Pistol,
+    SMG,
+    Rifle,
+    Shotgun,
+    Sniper,
+    Heavy,
+    MeleeOrTool
+};
+
+struct WeaponProfile {
+    float    aim_pull     = 0.28f; // Progressive LT resistance while aiming in
+    float    aim_lock     = 0.30f; // Crisp LT lock-in pulse
+    float    lock_at      = 0.62f; // LT travel threshold for lock-in pulse
+    uint64_t lock_ms      = 65;    // LT lock-in pulse duration
+    float    trigger_pull = 0.20f; // Progressive RT pre-travel resistance
+    float    trigger_wall = 0.26f; // Crisp RT wall click before break
+    float    wall_at      = 0.38f; // RT travel threshold for wall click
+    uint64_t wall_ms      = 50;    // RT wall click duration
+    float    shot_gain    = 0.90f; // RT gunshot recoil pulse strength
+    uint64_t shot_ms      = 85;    // RT gunshot pulse duration
+    float    shot_freq_hz = 16.0f; // Auto-fire modulation frequency
+    float    lt_bleed     = 0.22f; // Recoil bleed into LT while aiming
+};
+
+static const char* WeaponClassName(WeaponClass cls) {
+    switch (cls) {
+    case WeaponClass::Unarmed:     return "Unarmed";
+    case WeaponClass::Pistol:      return "Pistol";
+    case WeaponClass::SMG:         return "SMG";
+    case WeaponClass::Rifle:       return "Rifle";
+    case WeaponClass::Shotgun:     return "Shotgun";
+    case WeaponClass::Sniper:      return "Sniper";
+    case WeaponClass::Heavy:       return "Heavy";
+    case WeaponClass::MeleeOrTool: return "Melee/Tool";
+    }
+    return "Unknown";
+}
+
+static WeaponClass ClassifyWeapon(uint32_t hash) {
+    // Unarmed (both known unarmed hashes + 0)
+    if (hash == 0U || hash == 0xa2719263U || hash == 0x5595784fU) {
+        return WeaponClass::Unarmed;
+    }
+
+    switch (hash) {
+    // Handguns (14)
+    case 0xf591e1d5U: // Coil Shocker
+    case 0x63701876U: // Duke 1922
+    case 0x63900e61U: // Duke Mustang .357
+    case 0x29eb8ae0U: // Fairview Kalinga .50
+    case 0xb46f4efeU: // Girardi ES18
+    case 0x362c337eU: // Girardi ES9
+    case 0xb0942fb7U: // Hawk & Little .38
+    case 0x796a1f2aU: // Hawk & Little Morgan
+    case 0x5875b5dcU: // Klose K17
+    case 0x58a6daa2U: // Klose K17 MCD
+    case 0x9fcad864U: // Schlamm DRX
+    case 0xa96d4140U: // Scorpio Akulus
+    case 0xa0f6d6a7U: // Scorpio Nipper .38
+    case 0x40c2bfb8U: // Wortham WCR1
+        return WeaponClass::Pistol;
+
+    // SMGs (8)
+    case 0x78f78badU: // AdB PD-90
+    case 0x5ea6e528U: // BZI Vatra
+    case 0x3b209582U: // Deever Tech DSG
+    case 0x42a2194aU: // Schlamm DW-9
+    case 0x9b877501U: // Vom Feuer VF5
+    case 0xedda1bf8U: // Vom Feuer VF5C
+    case 0x241c85a2U: // Wortham W-10
+    case 0x817f229bU: // Zhang Wu Type 9
+        return WeaponClass::SMG;
+
+    // Shotguns (11)
+    case 0x73c0e6bdU: // Fortune & Son Gorse 425
+    case 0xf238661cU: // Fortune & Son Moreland 850
+    case 0x2e40179cU: // Girardi AZ1200
+    case 0xa4c51aaeU: // Girardi Super400
+    case 0x218cbd7dU: // Girardi Verro
+    case 0x8a47693cU: // Goodwin Comshot 12
+    case 0x62315124U: // Kozlov KVGA-12
+    case 0x6ee185acU: // Mason & Keen Longshot
+    case 0xdd26fa33U: // Mason & Keen Shortstraw
+    case 0x3a7f4de1U: // Shrewsbury Drifter
+    case 0xf6a49c8cU: // Shrewsbury Hobo
+        return WeaponClass::Shotgun;
+
+    // Assault & Tactical Rifles (9)
+    case 0xd20c3144U: // AdB FRA
+    case 0x298d4e30U: // Duke 556
+    case 0x1cdd313eU: // Hillinger Heathen
+    case 0x01b42dd9U: // Kozlov Hind
+    case 0x5dd5e66dU: // Kozlov KZ-59
+    case 0xb371b958U: // Vom Feuer VF-G1
+    case 0xacbf3e81U: // Hillinger M306
+    case 0xcf339c0dU: // Hillinger M306 TMR
+    case 0x77080f3eU: // Wortham W-14
+        return WeaponClass::Rifle;
+
+    // Sniper Rifles (7)
+    case 0xf6f083a9U: // Fairview FF-50
+    case 0x2f824957U: // Fairview FF-SR
+    case 0x13a8dc79U: // Fortune & Son Laird 350
+    case 0xe685e32fU: // Hawk & Little Mediator
+    case 0x3db03763U: // Shrewsbury SM-69
+    case 0xc4e9d4edU: // Shrewsbury SMS-01
+    case 0x5694b416U: // Wortham W-22
+        return WeaponClass::Sniper;
+
+    // LMGs & Launchers (5)
+    case 0xd1882243U: // AdB M350
+    case 0xf2fb85f4U: // Goodwin LMG 6
+    case 0x7115d13aU: // Deever Tech GLR40
+    case 0x1fef3cbdU: // Hauners H-AT
+    case 0x9a605b86U: // Hillinger Boomer
+        return WeaponClass::Heavy;
+
+    // Throwables (9)
+    case 0x665a20b5U: // Basketball
+    case 0x82ace2d4U: // Flash Grenade
+    case 0x300aea9fU: // Football
+    case 0xc24e18bfU: // Frag Grenade
+    case 0x9bfbea47U: // Mini Football
+    case 0x517ab3f0U: // Molotov
+    case 0x25eae03cU: // Sticky Bomb
+    case 0xc35c9bf1U: // Volleyball
+    case 0x48281305U: // Wheee Disc
+    // Melee (33)
+    case 0xa856495aU: // Aluminum Bat
+    case 0x29e48687U: // Baseball Bat
+    case 0x304358edU: // Baton
+    case 0xe9578d10U: // Brass Knuckles
+    case 0x8d6185fcU: // Bushcraft Knife
+    case 0x98e79c22U: // Chef's Knife
+    case 0x3bb4edf6U: // Claw Hammer
+    case 0xd5b28de0U: // Cleaver
+    case 0x92b24a47U: // Club Hammer
+    case 0x4969611cU: // Combat Knife
+    case 0xd39bacd9U: // Crowbar
+    case 0xec26da4aU: // Diving Knife
+    case 0xbb98e9a9U: // EDC Knife
+    case 0x1f1a340cU: // Fillet Knife
+    case 0x74fbf8d2U: // Golf Club (Classic)
+    case 0x0208ac5fU: // Golf Club (Driver)
+    case 0x1d1eabbbU: // Golf Club (Iron)
+    case 0x2b14d923U: // Golf Club (Wedge)
+    case 0x6b992eeeU: // Hunting Knife
+    case 0xed6e6008U: // Machete
+    case 0x72e7b75cU: // Mallet
+    case 0x2edafb4bU: // Pipe
+    case 0x2ada4ba0U: // Pipe Wrench
+    case 0x25dcbaccU: // Pool Cue
+    case 0xfb1f3128U: // Shovel
+    case 0x027df103U: // Sledgehammer
+    case 0x44b3e022U: // Spade
+    case 0xa17b7528U: // Survival Knife
+    case 0x3def9f33U: // Switchblade
+    case 0x7b806aceU: // Tennis Racket
+    case 0xc64cc482U: // Torque Wrench
+    case 0x8a545ec9U: // Vegetable Knife
+    case 0x535741a4U: // Wrench
+    // Tools (5)
+    case 0x9b1c613cU: // Binoculars
+    case 0xa6023444U: // Camera
+    case 0xccca787dU: // Fishing Rod
+    case 0xa2fb1caeU: // Gas Can
+    case 0xd17e2826U: // Metal Detector
+        return WeaponClass::MeleeOrTool;
+
+    default:
+        // Fallback for any unlisted firearm / mission weapon
+        return WeaponClass::Rifle;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Configuration (auto-created, upgraded, and hot-reloaded from impulse.ini)
 // ---------------------------------------------------------------------------
 struct Config {
     float gain                = 1.00f;
     float motor_floor         = 0.08f;
     float max_trigger         = 1.00f;
+    bool  hot_reload          = true;
+    bool  log_telemetry       = false;
 
     // Braking / ABS (LT)
     float brake_gain          = 0.14f;
@@ -65,19 +247,40 @@ struct Config {
     float surface_bump_gain   = 0.28f;
     float surface_grain_gain  = 0.22f;
 
-    // On-foot: progressive aiming & shooting (silent when held still)
-    float aim_pull_gain       = 0.28f; // Progressive LT resistance while aiming in
-    float aim_lock_gain       = 0.30f; // Lock-in click pulse on LT at 62% pull
-    float aim_hold_gain       = 0.00f; // Static hold rumble on LT (0.00 = silent)
-    float trigger_pull_gain   = 0.20f; // Pre-travel resistance on RT
-    float trigger_wall_gain   = 0.26f; // Crisp wall click on RT at 38% pull
-    float shot_gain           = 0.90f; // Weapon shot recoil pulse (RT)
-    float shot_freq_hz        = 18.0f;
+    // On-foot weapons global controls + flat fallback
+    bool  weapon_profiles     = true;
+    float aim_hold_gain       = 0.00f; // Global static hold rumble on LT (0.00 = silent)
+    WeaponProfile flat_weapon{ 0.28f, 0.30f, 0.62f, 65, 0.20f, 0.26f, 0.38f, 50, 0.90f, 80, 18.0f, 0.22f };
 
-    bool  log_telemetry       = false;
+    // Per-class weapon profiles
+    WeaponProfile wp_pistol  { 0.18f, 0.22f, 0.55f, 45, 0.16f, 0.24f, 0.32f, 40, 0.78f,  65, 14.0f, 0.14f };
+    WeaponProfile wp_smg     { 0.22f, 0.25f, 0.58f, 50, 0.18f, 0.22f, 0.35f, 40, 0.75f,  55, 24.0f, 0.18f };
+    WeaponProfile wp_rifle   { 0.28f, 0.30f, 0.62f, 65, 0.20f, 0.26f, 0.38f, 50, 0.90f,  85, 16.0f, 0.22f };
+    WeaponProfile wp_shotgun { 0.34f, 0.36f, 0.68f, 80, 0.26f, 0.34f, 0.45f, 60, 1.00f, 145, 10.0f, 0.42f };
+    WeaponProfile wp_sniper  { 0.38f, 0.40f, 0.72f, 85, 0.24f, 0.34f, 0.48f, 55, 1.00f, 135, 10.0f, 0.36f };
+    WeaponProfile wp_heavy   { 0.42f, 0.42f, 0.75f, 90, 0.28f, 0.35f, 0.45f, 60, 1.00f, 150, 11.0f, 0.45f };
+
+    const WeaponProfile& ProfileFor(WeaponClass cls) const {
+        if (!weapon_profiles) return flat_weapon;
+        switch (cls) {
+        case WeaponClass::Pistol:  return wp_pistol;
+        case WeaponClass::SMG:     return wp_smg;
+        case WeaponClass::Rifle:   return wp_rifle;
+        case WeaponClass::Shotgun: return wp_shotgun;
+        case WeaponClass::Sniper:  return wp_sniper;
+        case WeaponClass::Heavy:   return wp_heavy;
+        default:                   return wp_rifle;
+        }
+    }
 };
 
-static Config g_cfg{};
+// Lock-free double-buffered configuration for thread-safe hot-reload
+static Config           g_cfg_slots[2]{};
+static std::atomic<int> g_cfg_idx{ 0 };
+
+static const Config& ActiveConfig() {
+    return g_cfg_slots[g_cfg_idx.load(std::memory_order_acquire)];
+}
 
 // ---------------------------------------------------------------------------
 // Time and math utilities
@@ -132,6 +335,8 @@ static std::string      g_log_path = "impulse_log.txt";
 static std::string      g_ini_path = "impulse.ini";
 static CRITICAL_SECTION g_log_cs;
 static bool             g_log_cs_init = false;
+static FILETIME         g_ini_mtime{};
+static bool             g_ini_mtime_valid = false;
 
 static void InitPaths(HMODULE hMod) {
     char path[MAX_PATH]{};
@@ -151,7 +356,7 @@ static void ResetLogFile() {
     EnterCriticalSection(&g_log_cs);
     FILE* f = nullptr;
     if (fopen_s(&f, g_log_path.c_str(), "w") == 0 && f) {
-        fprintf(f, "--- ImpulseTriggersMod (Telemetry + Forza Surface + Weapons v3) ---\n");
+        fprintf(f, "--- ImpulseTriggersMod v1.1 (Telemetry + Forza Surface + Weapon Classes) ---\n");
         fclose(f);
     }
     LeaveCriticalSection(&g_log_cs);
@@ -173,17 +378,32 @@ static void LogFmt(const char* fmt, ...) {
     LeaveCriticalSection(&g_log_cs);
 }
 
+static bool GetIniMTime(FILETIME& out) {
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExA(g_ini_path.c_str(), GetFileExInfoStandard, &fad)) {
+        return false;
+    }
+    out = fad.ftLastWriteTime;
+    return true;
+}
+
 static void WriteIniFloat(const char* section, const char* key, float val) {
     char buf[32]{};
     sprintf_s(buf, "%.2f", val);
     WritePrivateProfileStringA(section, key, buf, g_ini_path.c_str());
 }
 
-static float ReadOrAddIniFloat(const char* section, const char* key, float def) {
+static void WriteIniInt(const char* section, const char* key, int val) {
+    char buf[32]{};
+    sprintf_s(buf, "%d", val);
+    WritePrivateProfileStringA(section, key, buf, g_ini_path.c_str());
+}
+
+static float ReadIniFloat(const char* section, const char* key, float def, bool write_missing) {
     char buf[64]{};
     DWORD n = GetPrivateProfileStringA(section, key, "", buf, sizeof(buf), g_ini_path.c_str());
     if (n == 0) {
-        WriteIniFloat(section, key, def);
+        if (write_missing) WriteIniFloat(section, key, def);
         return def;
     }
     char* end = nullptr;
@@ -191,78 +411,196 @@ static float ReadOrAddIniFloat(const char* section, const char* key, float def) 
     return (end != buf && std::isfinite(v)) ? v : def;
 }
 
-static void LoadOrCreateIni() {
-    DWORD attr = GetFileAttributesA(g_ini_path.c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES) {
-        FILE* f = nullptr;
-        if (fopen_s(&f, g_ini_path.c_str(), "w") == 0 && f) {
-            fprintf(f,
-                "; Xbox Impulse Triggers settings (changes apply on next game launch)\n"
-                "[General]\n"
-                "gain=1.00\n"
-                "log_telemetry=0\n"
-                "weapons_preset_ver=3\n\n"
-                "[Vehicle]\n"
-                "brake_gain=0.14\n"
-                "wheel_abs_gain=0.36\n"
-                "wheel_drive_gain=0.55\n"
-                "wheel_side_gain=0.35\n"
-                "shift_gain=0.00\n"
-                "damage_gain=0.22\n"
-                "impact_gain=0.60\n"
-                "landing_gain=0.55\n\n"
-                "[Surface]\n"
-                "; Road surface feedback (bumps/curbs and gravel/dirt roads)\n"
-                "surface_bump_gain=0.28\n"
-                "surface_grain_gain=0.22\n\n"
-                "[Weapons]\n"
-                "; Aiming (LT): pull resistance, lock-in click, static hold (0 = silent)\n"
-                "aim_pull_gain=0.28\n"
-                "aim_lock_gain=0.30\n"
-                "aim_hold_gain=0.00\n"
-                "; Shooting (RT): pre-travel pull, wall click before break, recoil\n"
-                "trigger_pull_gain=0.20\n"
-                "trigger_wall_gain=0.26\n"
-                "shot_gain=0.90\n"
-            );
-            fclose(f);
-            LogFmt("Created default config: %s", g_ini_path.c_str());
-        }
-    } else {
-        UINT ver = GetPrivateProfileIntA("General", "weapons_preset_ver", 1, g_ini_path.c_str());
-        if (ver < 3) {
-            WriteIniFloat("Weapons", "aim_pull_gain",     g_cfg.aim_pull_gain);
-            WriteIniFloat("Weapons", "aim_lock_gain",     g_cfg.aim_lock_gain);
-            WriteIniFloat("Weapons", "aim_hold_gain",     g_cfg.aim_hold_gain);
-            WriteIniFloat("Weapons", "trigger_pull_gain", g_cfg.trigger_pull_gain);
-            WriteIniFloat("Weapons", "trigger_wall_gain", g_cfg.trigger_wall_gain);
-            WriteIniFloat("Weapons", "shot_gain",         g_cfg.shot_gain);
-            WritePrivateProfileStringA("General", "weapons_preset_ver", "3", g_ini_path.c_str());
-            LogFmt("Upgraded [Weapons] defaults in impulse.ini to preset v3");
+static uint64_t ReadIniMs(const char* section, const char* key, uint64_t def, uint64_t lo, uint64_t hi, bool write_missing) {
+    char buf[64]{};
+    DWORD n = GetPrivateProfileStringA(section, key, "", buf, sizeof(buf), g_ini_path.c_str());
+    if (n == 0) {
+        if (write_missing) WriteIniInt(section, key, static_cast<int>(def));
+        return def;
+    }
+    char* end = nullptr;
+    long v = std::strtol(buf, &end, 10);
+    if (end == buf || v < 0) return def;
+    return std::clamp(static_cast<uint64_t>(v), lo, hi);
+}
+
+static void LoadWeaponProfileIni(const char* section, WeaponProfile& p, bool write_missing) {
+    p.aim_pull     = std::clamp(ReadIniFloat(section, "aim_pull",     p.aim_pull,     write_missing), 0.0f, 1.0f);
+    p.aim_lock     = std::clamp(ReadIniFloat(section, "aim_lock",     p.aim_lock,     write_missing), 0.0f, 1.0f);
+    p.trigger_pull = std::clamp(ReadIniFloat(section, "trigger_pull", p.trigger_pull, write_missing), 0.0f, 1.0f);
+    p.trigger_wall = std::clamp(ReadIniFloat(section, "trigger_wall", p.trigger_wall, write_missing), 0.0f, 1.0f);
+    p.shot_gain    = std::clamp(ReadIniFloat(section, "shot_gain",    p.shot_gain,    write_missing), 0.0f, 1.5f);
+    p.shot_ms      = ReadIniMs(section, "shot_ms", p.shot_ms, 20, 300, write_missing);
+    p.shot_freq_hz = std::clamp(ReadIniFloat(section, "shot_freq_hz", p.shot_freq_hz, write_missing), 4.0f, 40.0f);
+    p.lt_bleed     = std::clamp(ReadIniFloat(section, "lt_bleed",     p.lt_bleed,     write_missing), 0.0f, 1.0f);
+}
+
+static void LoadIniIntoConfig(bool is_startup) {
+    Config c{}; // starts from clean defaults
+
+    if (is_startup) {
+        DWORD attr = GetFileAttributesA(g_ini_path.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            FILE* f = nullptr;
+            if (fopen_s(&f, g_ini_path.c_str(), "w") == 0 && f) {
+                fprintf(f,
+                    "; Xbox Impulse Triggers settings (hot-reloads automatically while playing)\n"
+                    "[General]\n"
+                    "gain=1.00\n"
+                    "hot_reload=1\n"
+                    "log_telemetry=0\n"
+                    "weapons_preset_ver=4\n\n"
+                    "[Vehicle]\n"
+                    "brake_gain=0.14\n"
+                    "wheel_abs_gain=0.36\n"
+                    "wheel_drive_gain=0.55\n"
+                    "wheel_side_gain=0.35\n"
+                    "shift_gain=0.00\n"
+                    "damage_gain=0.22\n"
+                    "impact_gain=0.60\n"
+                    "landing_gain=0.55\n\n"
+                    "[Surface]\n"
+                    "; Road surface feedback (bumps/curbs and gravel/dirt roads)\n"
+                    "surface_bump_gain=0.28\n"
+                    "surface_grain_gain=0.22\n\n"
+                    "[Weapons]\n"
+                    "; weapon_profiles=1 enables per-class tuning below (0 uses flat values)\n"
+                    "weapon_profiles=1\n"
+                    "aim_hold_gain=0.00\n"
+                    "aim_pull_gain=0.28\n"
+                    "aim_lock_gain=0.30\n"
+                    "trigger_pull_gain=0.20\n"
+                    "trigger_wall_gain=0.26\n"
+                    "shot_gain=0.90\n\n"
+                    "[Weapon.Pistol]\n"
+                    "aim_pull=0.18\n"
+                    "aim_lock=0.22\n"
+                    "trigger_pull=0.16\n"
+                    "trigger_wall=0.24\n"
+                    "shot_gain=0.78\n"
+                    "shot_ms=65\n"
+                    "shot_freq_hz=14.00\n"
+                    "lt_bleed=0.14\n\n"
+                    "[Weapon.SMG]\n"
+                    "aim_pull=0.22\n"
+                    "aim_lock=0.25\n"
+                    "trigger_pull=0.18\n"
+                    "trigger_wall=0.22\n"
+                    "shot_gain=0.75\n"
+                    "shot_ms=55\n"
+                    "shot_freq_hz=24.00\n"
+                    "lt_bleed=0.18\n\n"
+                    "[Weapon.Rifle]\n"
+                    "aim_pull=0.28\n"
+                    "aim_lock=0.30\n"
+                    "trigger_pull=0.20\n"
+                    "trigger_wall=0.26\n"
+                    "shot_gain=0.90\n"
+                    "shot_ms=85\n"
+                    "shot_freq_hz=16.00\n"
+                    "lt_bleed=0.22\n\n"
+                    "[Weapon.Shotgun]\n"
+                    "aim_pull=0.34\n"
+                    "aim_lock=0.36\n"
+                    "trigger_pull=0.26\n"
+                    "trigger_wall=0.34\n"
+                    "shot_gain=1.00\n"
+                    "shot_ms=145\n"
+                    "shot_freq_hz=10.00\n"
+                    "lt_bleed=0.42\n\n"
+                    "[Weapon.Sniper]\n"
+                    "aim_pull=0.38\n"
+                    "aim_lock=0.40\n"
+                    "trigger_pull=0.24\n"
+                    "trigger_wall=0.34\n"
+                    "shot_gain=1.00\n"
+                    "shot_ms=135\n"
+                    "shot_freq_hz=10.00\n"
+                    "lt_bleed=0.36\n\n"
+                    "[Weapon.Heavy]\n"
+                    "aim_pull=0.42\n"
+                    "aim_lock=0.42\n"
+                    "trigger_pull=0.28\n"
+                    "trigger_wall=0.35\n"
+                    "shot_gain=1.00\n"
+                    "shot_ms=150\n"
+                    "shot_freq_hz=11.00\n"
+                    "lt_bleed=0.45\n"
+                );
+                fclose(f);
+                LogFmt("Created default config: %s", g_ini_path.c_str());
+            }
+        } else {
+            UINT ver = GetPrivateProfileIntA("General", "weapons_preset_ver", 1, g_ini_path.c_str());
+            if (ver < 4) {
+                if (ver < 3) {
+                    WriteIniFloat("Weapons", "aim_pull_gain",     c.flat_weapon.aim_pull);
+                    WriteIniFloat("Weapons", "aim_lock_gain",     c.flat_weapon.aim_lock);
+                    WriteIniFloat("Weapons", "aim_hold_gain",     c.aim_hold_gain);
+                    WriteIniFloat("Weapons", "trigger_pull_gain", c.flat_weapon.trigger_pull);
+                    WriteIniFloat("Weapons", "trigger_wall_gain", c.flat_weapon.trigger_wall);
+                    WriteIniFloat("Weapons", "shot_gain",         c.flat_weapon.shot_gain);
+                }
+                WritePrivateProfileStringA("General", "weapons_preset_ver", "4", g_ini_path.c_str());
+                LogFmt("Upgraded impulse.ini to preset v4 (per-class weapon profiles + hot-reload)");
+            }
         }
     }
 
-    g_cfg.gain               = std::clamp(ReadOrAddIniFloat("General", "gain", g_cfg.gain), 0.0f, 2.0f);
-    g_cfg.log_telemetry      = ReadOrAddIniFloat("General", "log_telemetry", 0.0f) >= 0.5f;
+    const bool wm = is_startup;
+    c.gain               = std::clamp(ReadIniFloat("General", "gain", c.gain, wm), 0.0f, 2.0f);
+    c.hot_reload         = ReadIniFloat("General", "hot_reload", 1.0f, wm) >= 0.5f;
+    c.log_telemetry      = ReadIniFloat("General", "log_telemetry", 0.0f, wm) >= 0.5f;
 
-    g_cfg.brake_gain         = std::clamp(ReadOrAddIniFloat("Vehicle", "brake_gain", g_cfg.brake_gain), 0.0f, 1.0f);
-    g_cfg.wheel_abs_gain     = std::clamp(ReadOrAddIniFloat("Vehicle", "wheel_abs_gain", g_cfg.wheel_abs_gain), 0.0f, 1.0f);
-    g_cfg.wheel_drive_gain   = std::clamp(ReadOrAddIniFloat("Vehicle", "wheel_drive_gain", g_cfg.wheel_drive_gain), 0.0f, 1.0f);
-    g_cfg.wheel_side_gain    = std::clamp(ReadOrAddIniFloat("Vehicle", "wheel_side_gain", g_cfg.wheel_side_gain), 0.0f, 1.0f);
-    g_cfg.shift_gain         = std::clamp(ReadOrAddIniFloat("Vehicle", "shift_gain", g_cfg.shift_gain), 0.0f, 1.0f);
-    g_cfg.damage_gain        = std::clamp(ReadOrAddIniFloat("Vehicle", "damage_gain", g_cfg.damage_gain), 0.0f, 1.0f);
-    g_cfg.impact_gain        = std::clamp(ReadOrAddIniFloat("Vehicle", "impact_gain", g_cfg.impact_gain), 0.0f, 1.0f);
-    g_cfg.landing_gain       = std::clamp(ReadOrAddIniFloat("Vehicle", "landing_gain", g_cfg.landing_gain), 0.0f, 1.0f);
+    c.brake_gain         = std::clamp(ReadIniFloat("Vehicle", "brake_gain", c.brake_gain, wm), 0.0f, 1.0f);
+    c.wheel_abs_gain     = std::clamp(ReadIniFloat("Vehicle", "wheel_abs_gain", c.wheel_abs_gain, wm), 0.0f, 1.0f);
+    c.wheel_drive_gain   = std::clamp(ReadIniFloat("Vehicle", "wheel_drive_gain", c.wheel_drive_gain, wm), 0.0f, 1.0f);
+    c.wheel_side_gain    = std::clamp(ReadIniFloat("Vehicle", "wheel_side_gain", c.wheel_side_gain, wm), 0.0f, 1.0f);
+    c.shift_gain         = std::clamp(ReadIniFloat("Vehicle", "shift_gain", c.shift_gain, wm), 0.0f, 1.0f);
+    c.damage_gain        = std::clamp(ReadIniFloat("Vehicle", "damage_gain", c.damage_gain, wm), 0.0f, 1.0f);
+    c.impact_gain        = std::clamp(ReadIniFloat("Vehicle", "impact_gain", c.impact_gain, wm), 0.0f, 1.0f);
+    c.landing_gain       = std::clamp(ReadIniFloat("Vehicle", "landing_gain", c.landing_gain, wm), 0.0f, 1.0f);
 
-    g_cfg.surface_bump_gain  = std::clamp(ReadOrAddIniFloat("Surface", "surface_bump_gain", g_cfg.surface_bump_gain), 0.0f, 1.0f);
-    g_cfg.surface_grain_gain = std::clamp(ReadOrAddIniFloat("Surface", "surface_grain_gain", g_cfg.surface_grain_gain), 0.0f, 1.0f);
+    c.surface_bump_gain  = std::clamp(ReadIniFloat("Surface", "surface_bump_gain", c.surface_bump_gain, wm), 0.0f, 1.0f);
+    c.surface_grain_gain = std::clamp(ReadIniFloat("Surface", "surface_grain_gain", c.surface_grain_gain, wm), 0.0f, 1.0f);
 
-    g_cfg.aim_pull_gain      = std::clamp(ReadOrAddIniFloat("Weapons", "aim_pull_gain", g_cfg.aim_pull_gain), 0.0f, 1.0f);
-    g_cfg.aim_lock_gain      = std::clamp(ReadOrAddIniFloat("Weapons", "aim_lock_gain", g_cfg.aim_lock_gain), 0.0f, 1.0f);
-    g_cfg.aim_hold_gain      = std::clamp(ReadOrAddIniFloat("Weapons", "aim_hold_gain", g_cfg.aim_hold_gain), 0.0f, 1.0f);
-    g_cfg.trigger_pull_gain  = std::clamp(ReadOrAddIniFloat("Weapons", "trigger_pull_gain", g_cfg.trigger_pull_gain), 0.0f, 1.0f);
-    g_cfg.trigger_wall_gain  = std::clamp(ReadOrAddIniFloat("Weapons", "trigger_wall_gain", g_cfg.trigger_wall_gain), 0.0f, 1.0f);
-    g_cfg.shot_gain          = std::clamp(ReadOrAddIniFloat("Weapons", "shot_gain", g_cfg.shot_gain), 0.0f, 1.5f);
+    c.weapon_profiles          = ReadIniFloat("Weapons", "weapon_profiles", 1.0f, wm) >= 0.5f;
+    c.aim_hold_gain            = std::clamp(ReadIniFloat("Weapons", "aim_hold_gain", c.aim_hold_gain, wm), 0.0f, 1.0f);
+    c.flat_weapon.aim_pull     = std::clamp(ReadIniFloat("Weapons", "aim_pull_gain", c.flat_weapon.aim_pull, wm), 0.0f, 1.0f);
+    c.flat_weapon.aim_lock     = std::clamp(ReadIniFloat("Weapons", "aim_lock_gain", c.flat_weapon.aim_lock, wm), 0.0f, 1.0f);
+    c.flat_weapon.trigger_pull = std::clamp(ReadIniFloat("Weapons", "trigger_pull_gain", c.flat_weapon.trigger_pull, wm), 0.0f, 1.0f);
+    c.flat_weapon.trigger_wall = std::clamp(ReadIniFloat("Weapons", "trigger_wall_gain", c.flat_weapon.trigger_wall, wm), 0.0f, 1.0f);
+    c.flat_weapon.shot_gain    = std::clamp(ReadIniFloat("Weapons", "shot_gain", c.flat_weapon.shot_gain, wm), 0.0f, 1.5f);
+
+    LoadWeaponProfileIni("Weapon.Pistol",  c.wp_pistol,  wm);
+    LoadWeaponProfileIni("Weapon.SMG",     c.wp_smg,     wm);
+    LoadWeaponProfileIni("Weapon.Rifle",   c.wp_rifle,   wm);
+    LoadWeaponProfileIni("Weapon.Shotgun", c.wp_shotgun, wm);
+    LoadWeaponProfileIni("Weapon.Sniper",  c.wp_sniper,  wm);
+    LoadWeaponProfileIni("Weapon.Heavy",   c.wp_heavy,   wm);
+
+    int cur = g_cfg_idx.load(std::memory_order_relaxed);
+    int next = 1 - cur;
+    g_cfg_slots[next] = c;
+    g_cfg_idx.store(next, std::memory_order_release);
+
+    FILETIME mt{};
+    if (GetIniMTime(mt)) {
+        g_ini_mtime = mt;
+        g_ini_mtime_valid = true;
+    }
+}
+
+static void CheckHotReloadIni() {
+    if (!ActiveConfig().hot_reload) return;
+    FILETIME mt{};
+    if (!GetIniMTime(mt)) return;
+    if (!g_ini_mtime_valid || CompareFileTime(&mt, &g_ini_mtime) != 0) {
+        Sleep(40); // Let the editor finish flushing the file
+        LoadIniIntoConfig(false);
+        LogFmt("Hot-reloaded impulse.ini (gain=%.2f, weapon_profiles=%d)",
+               ActiveConfig().gain, ActiveConfig().weapon_profiles ? 1 : 0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -308,7 +646,6 @@ static constexpr uint32_t PED_COMP_VEH_ALT       = 0x46;
 static constexpr uint32_t PED_COMP_VEHICLE       = 0x47;
 static constexpr uint32_t PED_COMP_WEAPON        = 0x4b;
 static constexpr uint64_t PED_WEAPON_HASH_OFF    = 0x1714ULL;
-static constexpr uint32_t WEAPON_UNARMED_HASH    = 0xa2719263U;
 static constexpr uint32_t PED_IN_VEHICLE_BIT     = 0x20U;
 static constexpr uint8_t  ENTITY_TYPE_VEHICLE    = 2;
 static constexpr uint8_t  ENTITY_TYPE_PED        = 3;
@@ -498,21 +835,21 @@ static bool PedCompWithSize(uint64_t base, uint32_t ped_handle, uint32_t comp_id
     return EcsSlotPtrWithSize(ped_handle & INVALID_HANDLE_IDX, stride, map, pools, comp_id, out_ptr, out_size);
 }
 
-static bool IsPlayerArmed(uint64_t base) {
+static uint32_t EquippedWeaponHash(uint64_t base) {
     uint64_t player = 0;
-    if (!ReadVal(base + RVA_LOCAL_PLAYER, player) || !PtrOk(player)) return false;
+    if (!ReadVal(base + RVA_LOCAL_PLAYER, player) || !PtrOk(player)) return 0;
     uint8_t etype = 0;
-    if (!ReadVal(player + 0x30ULL, etype) || etype != ENTITY_TYPE_PED) return false;
+    if (!ReadVal(player + 0x30ULL, etype) || etype != ENTITY_TYPE_PED) return 0;
     uint32_t ped_handle = 0;
-    if (!ReadVal(player + 0x9cULL, ped_handle)) return false;
+    if (!ReadVal(player + 0x9cULL, ped_handle)) return 0;
 
     uint64_t comp = 0, elem_size = 0;
-    if (!PedCompWithSize(base, ped_handle, PED_COMP_WEAPON, comp, elem_size)) return false;
-    if (elem_size < PED_WEAPON_HASH_OFF + 4) return false;
+    if (!PedCompWithSize(base, ped_handle, PED_COMP_WEAPON, comp, elem_size)) return 0;
+    if (elem_size < PED_WEAPON_HASH_OFF + 4) return 0;
 
-    uint32_t weapon_hash = WEAPON_UNARMED_HASH;
-    if (!ReadVal(comp + PED_WEAPON_HASH_OFF, weapon_hash)) return false;
-    return weapon_hash != 0 && weapon_hash != WEAPON_UNARMED_HASH;
+    uint32_t weapon_hash = 0;
+    if (!ReadVal(comp + PED_WEAPON_HASH_OFF, weapon_hash)) return 0;
+    return weapon_hash;
 }
 
 static bool PlayersVehicle(uint64_t base, uint64_t& out_entity, uint32_t& out_handle) {
@@ -950,7 +1287,7 @@ static std::atomic<float>    g_game_high{ 0.0f };
 static std::atomic<bool>     g_in_play{ false };
 static std::atomic<bool>     g_in_vehicle{ false };
 static std::atomic<bool>     g_airborne{ false };
-static std::atomic<bool>     g_is_armed{ false };
+static std::atomic<uint32_t> g_weapon_hash{ 0 };
 static std::atomic<bool>     g_wheels_ok{ false };
 static std::atomic<float>    g_veh_speed{ 0.0f };
 static std::atomic<float>    g_veh_lt{ 0.0f };
@@ -981,6 +1318,7 @@ static void ScriptTickInternal() {
     if (!InPlay(base)) {
         g_in_play.store(false, std::memory_order_relaxed);
         g_in_vehicle.store(false, std::memory_order_relaxed);
+        g_weapon_hash.store(0, std::memory_order_relaxed);
         g_veh_lt.store(0.0f, std::memory_order_relaxed);
         g_veh_rt.store(0.0f, std::memory_order_relaxed);
         g_veh_bump.store(0.0f, std::memory_order_relaxed);
@@ -1026,26 +1364,25 @@ static void ScriptTickInternal() {
     g_veh_speed.store(sample.speed, std::memory_order_relaxed);
     g_wheels_ok.store(sample.slip.valid, std::memory_order_relaxed);
 
-    if (!sample.valid) {
-        g_is_armed.store(IsPlayerArmed(base), std::memory_order_relaxed);
-    } else {
-        g_is_armed.store(false, std::memory_order_relaxed);
-    }
+    uint32_t whash = sample.valid ? 0U : EquippedWeaponHash(base);
+    g_weapon_hash.store(whash, std::memory_order_relaxed);
 
+    const Config& cfg = ActiveConfig();
     float lt = 0.0f, rt = 0.0f, bump = 0.0f;
-    g_engine.Update(sample, g_cfg, lt, rt, bump);
+    g_engine.Update(sample, cfg, lt, rt, bump);
     g_veh_lt.store(lt, std::memory_order_relaxed);
     g_veh_rt.store(rt, std::memory_order_relaxed);
     g_veh_bump.store(bump, std::memory_order_relaxed);
 
-    if (g_cfg.log_telemetry) {
+    if (cfg.log_telemetry) {
         uint64_t now = now_ms();
         uint64_t prev_log = g_last_telem_log.load(std::memory_order_relaxed);
         if (now >= prev_log + 1000 && g_last_telem_log.compare_exchange_weak(prev_log, now)) {
-            LogFmt("TELEM veh=%d air=%d spd=%.1f wheels=%d(d=%.2f b=%.2f s=%.2f) armed=%d out=(%.2f,%.2f) bump=%.2f",
+            WeaponClass wcls = ClassifyWeapon(whash);
+            LogFmt("TELEM veh=%d air=%d spd=%.1f wheels=%d(d=%.2f b=%.2f s=%.2f) wep=0x%08X(%s) out=(%.2f,%.2f) bump=%.2f",
                 sample.valid ? 1 : 0, sample.airborne ? 1 : 0, sample.speed,
                 sample.slip.valid ? 1 : 0, sample.slip.drive, sample.slip.brake, sample.slip.side,
-                g_is_armed.load(std::memory_order_relaxed) ? 1 : 0, lt, rt, bump);
+                whash, WeaponClassName(wcls), lt, rt, bump);
         }
     }
 }
@@ -1208,7 +1545,7 @@ static void HookAllXInputDlls() {
 // ---------------------------------------------------------------------------
 static void ImpulseLoop() {
     ResetLogFile();
-    LoadOrCreateIni();
+    LoadIniIntoConfig(true);
 
     bool com_ok = false;
     try {
@@ -1239,6 +1576,8 @@ static void ImpulseLoop() {
     bool     aim_locked      = false;
     bool     rt_wall_passed  = false;
     bool     rt_fired        = false;
+    uint32_t last_wep_hash   = 0xFFFFFFFFU;
+    int      wep_log_count   = 0;
     uint64_t high_hold_ms    = 0;
     uint64_t lt_moving_until = 0;
     uint64_t rt_moving_until = 0;
@@ -1251,6 +1590,7 @@ static void ImpulseLoop() {
     uint64_t prev_ms        = now_ms();
     uint64_t last_pad_check = 0;
     uint64_t last_scan      = 0;
+    uint64_t last_ini_check = 0;
     bool     logged_pad     = false;
     bool     logged_fault   = false;
     bool     logged_wheels  = false;
@@ -1294,6 +1634,11 @@ static void ImpulseLoop() {
             }
         }
 
+        if (now - last_ini_check >= 1500) {
+            last_ini_check = now;
+            CheckHotReloadIni();
+        }
+
         if (now - last_pad_check >= 2000 || !logged_pad) {
             last_pad_check = now;
             try {
@@ -1319,6 +1664,7 @@ static void ImpulseLoop() {
 
         if (pad && g_xinput_fired.load(std::memory_order_acquire)) {
             try {
+                const Config& cfg = ActiveConfig();
                 auto reading = pad.GetCurrentReading();
 
                 float lt_in = static_cast<float>(reading.LeftTrigger);
@@ -1363,8 +1709,8 @@ static void ImpulseLoop() {
                             float spd_k = eased(speed, 1.5f, 12.0f);
 
                             float low_bump = 0.0f;
-                            if (game_low > 0.035f && g_cfg.surface_bump_gain > 0.0f) {
-                                low_bump = g_cfg.surface_bump_gain * std::clamp(game_low * 1.15f, 0.0f, 1.0f) * spd_k;
+                            if (game_low > 0.035f && cfg.surface_bump_gain > 0.0f) {
+                                low_bump = cfg.surface_bump_gain * std::clamp(game_low * 1.15f, 0.0f, 1.0f) * spd_k;
                             }
                             surface_lvl = std::max(low_bump, bump);
 
@@ -1376,12 +1722,12 @@ static void ImpulseLoop() {
 
                             bool is_surface_grain = (high_hold_ms >= 150) || (game_high > 0.04f && game_low > 0.035f);
                             float grain_target = 0.0f;
-                            if (is_surface_grain && g_cfg.surface_grain_gain > 0.0f) {
+                            if (is_surface_grain && cfg.surface_grain_gain > 0.0f) {
                                 float freq = std::clamp(12.0f + speed * 0.45f, 12.0f, 26.0f);
                                 grain_phase += TAU * freq * dt;
                                 if (grain_phase > TAU) grain_phase -= TAU;
                                 float texture_mod = 0.72f + 0.28f * std::sin(grain_phase);
-                                grain_target = g_cfg.surface_grain_gain * std::clamp(game_high * 1.25f, 0.0f, 1.0f) * spd_k * texture_mod;
+                                grain_target = cfg.surface_grain_gain * std::clamp(game_high * 1.25f, 0.0f, 1.0f) * spd_k * texture_mod;
                             }
                             surface_smooth = follow(surface_smooth, grain_target, dt, 0.05f, 0.14f);
                             surface_lvl = std::max(surface_lvl, surface_smooth);
@@ -1394,17 +1740,31 @@ static void ImpulseLoop() {
                         out_rt = std::max(out_rt, surface_lvl);
                     } else {
                         // ---------------------------------------------------
-                        // ON FOOT: progressive aim (LT) + pre-travel & recoil (RT)
+                        // ON FOOT: per-class weapon profiles + impacts
                         // ---------------------------------------------------
                         high_hold_ms = 0;
                         surface_smooth = 0.0f;
 
-                        bool armed   = g_is_armed.load(std::memory_order_relaxed);
-                        bool lt_held = lt_in > 0.20f;
-                        bool rt_held = rt_in > 0.20f;
+                        uint32_t whash = g_weapon_hash.load(std::memory_order_relaxed);
+                        WeaponClass wcls = ClassifyWeapon(whash);
 
-                        if (armed) {
-                            // 1) Left trigger (LT): progressive pull (4%..88%) + lock-in click at 62%
+                        if (whash != last_wep_hash) {
+                            last_wep_hash = whash;
+                            ResetWeaponState();
+                            if (wep_log_count < 64 || cfg.log_telemetry) {
+                                wep_log_count++;
+                                LogFmt("Weapon switched: 0x%08X -> %s", whash, WeaponClassName(wcls));
+                            }
+                        }
+
+                        bool is_firearm = (wcls != WeaponClass::Unarmed && wcls != WeaponClass::MeleeOrTool);
+                        bool lt_held    = lt_in > 0.20f;
+                        bool rt_held    = rt_in > 0.20f;
+
+                        if (is_firearm) {
+                            const WeaponProfile& prof = cfg.ProfileFor(wcls);
+
+                            // Left trigger (LT): progressive aiming pull + class-specific lock-in click
                             if (lt_in < 0.04f) {
                                 lt_peak = 0.0f;
                                 lt_moving_until = 0;
@@ -1412,7 +1772,7 @@ static void ImpulseLoop() {
                             } else if (lt_in < lt_peak - 0.04f) {
                                 lt_peak = lt_in;
                                 lt_moving_until = 0;
-                                if (lt_in < 0.35f) aim_locked = false;
+                                if (lt_in < prof.lock_at * 0.55f) aim_locked = false;
                             } else if (lt_in > lt_peak + 0.007f) {
                                 lt_peak = lt_in;
                                 if (lt_in < 0.92f) {
@@ -1420,31 +1780,31 @@ static void ImpulseLoop() {
                                 }
                             }
 
-                            if (lt_in >= 0.62f && !aim_locked) {
+                            if (lt_in >= prof.lock_at && !aim_locked) {
                                 aim_locked = true;
-                                if (g_cfg.aim_lock_gain > 0.0f) {
-                                    aim_lock_pulse = Pulse::start_pulse(now, 65, g_cfg.aim_lock_gain);
+                                if (prof.aim_lock > 0.0f) {
+                                    aim_lock_pulse = Pulse::start_pulse(now, prof.lock_ms, prof.aim_lock);
                                 }
                             }
 
                             float lt_target = 0.0f;
-                            if (lt_in > 0.04f && now < lt_moving_until && g_cfg.aim_pull_gain > 0.0f) {
+                            if (lt_in > 0.04f && now < lt_moving_until && prof.aim_pull > 0.0f) {
                                 float travel = eased(lt_in, 0.04f, 0.88f);
                                 float freq = 18.0f + 16.0f * travel;
                                 lt_tex_phase += TAU * freq * dt;
                                 if (lt_tex_phase > TAU) lt_tex_phase -= TAU;
                                 float tex = 0.88f + 0.12f * std::sin(lt_tex_phase);
-                                lt_target = g_cfg.aim_pull_gain * (0.58f + 0.42f * travel) * tex;
+                                lt_target = prof.aim_pull * (0.58f + 0.42f * travel) * tex;
                             }
-                            if (aim_locked && g_cfg.aim_hold_gain > 0.0f) {
-                                lt_target = std::max(lt_target, g_cfg.aim_hold_gain);
+                            if (aim_locked && cfg.aim_hold_gain > 0.0f) {
+                                lt_target = std::max(lt_target, cfg.aim_hold_gain);
                             }
 
                             float lt_down_tc = (lt_in <= 0.04f) ? 0.03f : 0.06f;
                             lt_pull_smooth = follow(lt_pull_smooth, lt_target, dt, 0.02f, lt_down_tc);
                             out_lt = std::max(out_lt, lt_pull_smooth);
 
-                            // 2) Right trigger (RT): pre-travel pull to wall click (38%), silent until shot
+                            // Right trigger (RT): pre-travel pull to wall click, silent until shot
                             if (rt_in < 0.04f) {
                                 rt_peak = 0.0f;
                                 rt_moving_until = 0;
@@ -1459,28 +1819,28 @@ static void ImpulseLoop() {
                                 }
                             } else if (rt_in > rt_peak + 0.007f) {
                                 rt_peak = rt_in;
-                                if (!rt_wall_passed && !rt_fired && rt_in < 0.45f) {
+                                if (!rt_wall_passed && !rt_fired && rt_in < prof.wall_at + 0.08f) {
                                     rt_moving_until = now + 220;
                                 }
                             }
 
-                            if (rt_in >= 0.38f && !rt_wall_passed) {
+                            if (rt_in >= prof.wall_at && !rt_wall_passed) {
                                 rt_wall_passed = true;
                                 rt_moving_until = 0;
-                                if (!rt_fired && total_rumble < 0.08f && g_cfg.trigger_wall_gain > 0.0f) {
-                                    rt_wall_pulse = Pulse::start_pulse(now, 50, g_cfg.trigger_wall_gain);
+                                if (!rt_fired && total_rumble < 0.08f && prof.trigger_wall > 0.0f) {
+                                    rt_wall_pulse = Pulse::start_pulse(now, prof.wall_ms, prof.trigger_wall);
                                 }
                             }
 
                             float rt_target = 0.0f;
                             if (!rt_wall_passed && !rt_fired && total_rumble < 0.08f &&
-                                rt_in > 0.04f && now < rt_moving_until && g_cfg.trigger_pull_gain > 0.0f) {
-                                float pull = eased(rt_in, 0.04f, 0.38f);
+                                rt_in > 0.04f && now < rt_moving_until && prof.trigger_pull > 0.0f) {
+                                float pull = eased(rt_in, 0.04f, prof.wall_at);
                                 float freq = 22.0f + 12.0f * pull;
                                 rt_tex_phase += TAU * freq * dt;
                                 if (rt_tex_phase > TAU) rt_tex_phase -= TAU;
                                 float tex = 0.88f + 0.12f * std::sin(rt_tex_phase);
-                                rt_target = g_cfg.trigger_pull_gain * (0.60f + 0.40f * pull) * tex;
+                                rt_target = prof.trigger_pull * (0.60f + 0.40f * pull) * tex;
                             }
 
                             if (rt_wall_passed || rt_fired || total_rumble >= 0.08f) {
@@ -1489,32 +1849,34 @@ static void ImpulseLoop() {
                                 rt_pull_smooth = follow(rt_pull_smooth, rt_target, dt, 0.02f, 0.05f);
                             }
                             out_rt = std::max(out_rt, rt_pull_smooth);
+
+                            // Weapon shots (single-shot + class-tuned automatic recoil)
+                            if (rt_held && total_rumble > 0.08f && prof.shot_gain > 0.0f) {
+                                rt_fired = true;
+                                if (delta_high > 0.06f || delta_low > 0.10f) {
+                                    float power = std::clamp(total_rumble * prof.shot_gain, 0.25f, 1.0f);
+                                    shot_pulse = Pulse::start_pulse(now, prof.shot_ms, power);
+                                }
+                                if (total_rumble > 0.10f) {
+                                    shot_phase += TAU * prof.shot_freq_hz * dt;
+                                    if (shot_phase > TAU) shot_phase -= TAU;
+                                    float mod = 0.65f + 0.35f * std::sin(shot_phase);
+                                    float sustained = std::clamp((game_high * 0.65f + game_low * 0.25f) * prof.shot_gain * mod, 0.0f, 0.85f);
+                                    out_rt = std::max(out_rt, sustained);
+                                }
+                                if (lt_held && prof.lt_bleed > 0.0f) {
+                                    out_lt = std::max(out_lt, std::clamp(total_rumble * prof.lt_bleed, 0.0f, prof.lt_bleed + 0.05f));
+                                }
+                            }
                         } else {
+                            // Unarmed, melee, throwables, and tools: no fake firearm trigger feel
                             ResetWeaponState();
                         }
 
-                        // 3) Weapon shots (single-shot + automatic recoil)
-                        if (rt_held && total_rumble > 0.08f) {
-                            rt_fired = true;
-                            if (delta_high > 0.06f || delta_low > 0.10f) {
-                                float power = std::clamp(total_rumble * g_cfg.shot_gain, 0.25f, 1.0f);
-                                shot_pulse = Pulse::start_pulse(now, 80, power);
-                            }
-                            if (total_rumble > 0.10f) {
-                                shot_phase += TAU * g_cfg.shot_freq_hz * dt;
-                                if (shot_phase > TAU) shot_phase -= TAU;
-                                float mod = 0.65f + 0.35f * std::sin(shot_phase);
-                                float sustained = std::clamp((game_high * 0.65f + game_low * 0.25f) * mod, 0.0f, 0.78f);
-                                out_rt = std::max(out_rt, sustained);
-                            }
-                            if (lt_held) {
-                                out_lt = std::max(out_lt, std::clamp(total_rumble * 0.22f, 0.0f, 0.24f));
-                            }
-                        }
-
-                        // 4) Explosions / heavy impacts near the player
-                        if (!rt_held && (delta_low > 0.32f || delta_high > 0.38f)) {
-                            float power = std::clamp(total_rumble * g_cfg.impact_gain, 0.25f, 0.85f);
+                        // Explosions / heavy impacts near the player (also works for melee/throwables)
+                        bool allow_impact = !is_firearm || !rt_held;
+                        if (allow_impact && (delta_low > 0.30f || delta_high > 0.36f)) {
+                            float power = std::clamp(total_rumble * cfg.impact_gain, 0.25f, 0.85f);
                             foot_impact_pulse = Pulse::start_pulse(now, 160, power);
                         }
 
@@ -1523,7 +1885,7 @@ static void ImpulseLoop() {
                     }
                 } else {
                     if (rt_in > 0.20f && total_rumble > 0.08f && (delta_high > 0.06f || delta_low > 0.10f)) {
-                        shot_pulse = Pulse::start_pulse(now, 80, std::clamp(total_rumble * g_cfg.shot_gain, 0.25f, 1.0f));
+                        shot_pulse = Pulse::start_pulse(now, 80, std::clamp(total_rumble * cfg.flat_weapon.shot_gain, 0.25f, 1.0f));
                     }
                     out_rt = shot_pulse.at(now);
                 }
@@ -1531,8 +1893,8 @@ static void ImpulseLoop() {
                 GamepadVibration vib{};
                 vib.LeftMotor    = game_low;
                 vib.RightMotor   = game_high;
-                vib.LeftTrigger  = shape(out_lt, g_cfg);
-                vib.RightTrigger = shape(out_rt, g_cfg);
+                vib.LeftTrigger  = shape(out_lt, cfg);
+                vib.RightTrigger = shape(out_rt, cfg);
                 pad.Vibration(vib);
 
                 prev_low  = game_low;
