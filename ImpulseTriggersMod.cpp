@@ -50,10 +50,10 @@ struct WeaponProfile {
     float    trigger_wall = 0.26f; // Crisp RT wall click before break
     float    wall_at      = 0.38f; // RT travel threshold for wall click
     uint64_t wall_ms      = 50;    // RT wall click duration
-    float    shot_gain    = 0.90f; // RT gunshot recoil pulse strength
-    uint64_t shot_ms      = 85;    // RT gunshot pulse duration
-    float    shot_freq_hz = 16.0f; // Auto-fire modulation frequency
-    float    lt_bleed     = 0.22f; // Recoil bleed into LT while aiming
+    float    shot_gain    = 1.15f; // RT gunshot recoil pulse strength
+    uint64_t shot_ms      = 90;    // RT gunshot pulse duration
+    float    shot_freq_hz = 14.0f; // Auto-fire recoil kick frequency (Hz)
+    float    lt_bleed     = 0.10f; // Minimal recoil echo on LT while aiming & firing
 };
 
 static const char* WeaponClassName(WeaponClass cls) {
@@ -250,15 +250,15 @@ struct Config {
     // On-foot weapons global controls + flat fallback
     bool  weapon_profiles     = true;
     float aim_hold_gain       = 0.00f; // Global static hold rumble on LT (0.00 = silent)
-    WeaponProfile flat_weapon{ 0.28f, 0.30f, 0.62f, 65, 0.20f, 0.26f, 0.38f, 50, 0.90f, 80, 18.0f, 0.22f };
+    WeaponProfile flat_weapon{ 0.28f, 0.30f, 0.62f, 65, 0.20f, 0.26f, 0.38f, 50, 1.15f, 90, 14.0f, 0.10f };
 
-    // Per-class weapon profiles
-    WeaponProfile wp_pistol  { 0.18f, 0.22f, 0.55f, 45, 0.16f, 0.24f, 0.32f, 40, 0.78f,  65, 14.0f, 0.14f };
-    WeaponProfile wp_smg     { 0.22f, 0.25f, 0.58f, 50, 0.18f, 0.22f, 0.35f, 40, 0.75f,  55, 24.0f, 0.18f };
-    WeaponProfile wp_rifle   { 0.28f, 0.30f, 0.62f, 65, 0.20f, 0.26f, 0.38f, 50, 0.90f,  85, 16.0f, 0.22f };
-    WeaponProfile wp_shotgun { 0.34f, 0.36f, 0.68f, 80, 0.26f, 0.34f, 0.45f, 60, 1.00f, 145, 10.0f, 0.42f };
-    WeaponProfile wp_sniper  { 0.38f, 0.40f, 0.72f, 85, 0.24f, 0.34f, 0.48f, 55, 1.00f, 135, 10.0f, 0.36f };
-    WeaponProfile wp_heavy   { 0.42f, 0.42f, 0.75f, 90, 0.28f, 0.35f, 0.45f, 60, 1.00f, 150, 11.0f, 0.45f };
+    // Per-class weapon profiles (RT-focused gunfire, minimal LT recoil echo)
+    WeaponProfile wp_pistol  { 0.18f, 0.22f, 0.55f, 45, 0.16f, 0.24f, 0.32f, 40, 1.00f,  75, 12.0f, 0.08f };
+    WeaponProfile wp_smg     { 0.22f, 0.25f, 0.58f, 50, 0.18f, 0.22f, 0.35f, 40, 0.95f,  60, 22.0f, 0.08f };
+    WeaponProfile wp_rifle   { 0.28f, 0.30f, 0.62f, 65, 0.20f, 0.26f, 0.38f, 50, 1.15f,  90, 14.0f, 0.10f };
+    WeaponProfile wp_shotgun { 0.34f, 0.36f, 0.68f, 80, 0.26f, 0.34f, 0.45f, 60, 1.30f, 165,  8.0f, 0.16f };
+    WeaponProfile wp_sniper  { 0.38f, 0.40f, 0.72f, 85, 0.24f, 0.34f, 0.48f, 55, 1.30f, 155,  8.0f, 0.14f };
+    WeaponProfile wp_heavy   { 0.42f, 0.42f, 0.75f, 90, 0.28f, 0.35f, 0.45f, 60, 1.35f, 160, 10.0f, 0.18f };
 
     const WeaponProfile& ProfileFor(WeaponClass cls) const {
         if (!weapon_profiles) return flat_weapon;
@@ -356,7 +356,7 @@ static void ResetLogFile() {
     EnterCriticalSection(&g_log_cs);
     FILE* f = nullptr;
     if (fopen_s(&f, g_log_path.c_str(), "w") == 0 && f) {
-        fprintf(f, "--- ImpulseTriggersMod v1.1 (Telemetry + Forza Surface + Weapon Classes) ---\n");
+        fprintf(f, "--- ImpulseTriggersMod v1.2 (Telemetry + Forza Surface + RT-Focused Weapons) ---\n");
         fclose(f);
     }
     LeaveCriticalSection(&g_log_cs);
@@ -424,6 +424,13 @@ static uint64_t ReadIniMs(const char* section, const char* key, uint64_t def, ui
     return std::clamp(static_cast<uint64_t>(v), lo, hi);
 }
 
+static void UpgradeWeaponRecoilIni(const char* section, const WeaponProfile& p) {
+    WriteIniFloat(section, "shot_gain",    p.shot_gain);
+    WriteIniInt(section,   "shot_ms",      static_cast<int>(p.shot_ms));
+    WriteIniFloat(section, "shot_freq_hz", p.shot_freq_hz);
+    WriteIniFloat(section, "lt_bleed",     p.lt_bleed);
+}
+
 static void LoadWeaponProfileIni(const char* section, WeaponProfile& p, bool write_missing) {
     p.aim_pull     = std::clamp(ReadIniFloat(section, "aim_pull",     p.aim_pull,     write_missing), 0.0f, 1.0f);
     p.aim_lock     = std::clamp(ReadIniFloat(section, "aim_lock",     p.aim_lock,     write_missing), 0.0f, 1.0f);
@@ -449,7 +456,7 @@ static void LoadIniIntoConfig(bool is_startup) {
                     "gain=1.00\n"
                     "hot_reload=1\n"
                     "log_telemetry=0\n"
-                    "weapons_preset_ver=4\n\n"
+                    "weapons_preset_ver=5\n\n"
                     "[Vehicle]\n"
                     "brake_gain=0.14\n"
                     "wheel_abs_gain=0.36\n"
@@ -471,78 +478,84 @@ static void LoadIniIntoConfig(bool is_startup) {
                     "aim_lock_gain=0.30\n"
                     "trigger_pull_gain=0.20\n"
                     "trigger_wall_gain=0.26\n"
-                    "shot_gain=0.90\n\n"
+                    "shot_gain=1.15\n\n"
                     "[Weapon.Pistol]\n"
                     "aim_pull=0.18\n"
                     "aim_lock=0.22\n"
                     "trigger_pull=0.16\n"
                     "trigger_wall=0.24\n"
-                    "shot_gain=0.78\n"
-                    "shot_ms=65\n"
-                    "shot_freq_hz=14.00\n"
-                    "lt_bleed=0.14\n\n"
+                    "shot_gain=1.00\n"
+                    "shot_ms=75\n"
+                    "shot_freq_hz=12.00\n"
+                    "lt_bleed=0.08\n\n"
                     "[Weapon.SMG]\n"
                     "aim_pull=0.22\n"
                     "aim_lock=0.25\n"
                     "trigger_pull=0.18\n"
                     "trigger_wall=0.22\n"
-                    "shot_gain=0.75\n"
-                    "shot_ms=55\n"
-                    "shot_freq_hz=24.00\n"
-                    "lt_bleed=0.18\n\n"
+                    "shot_gain=0.95\n"
+                    "shot_ms=60\n"
+                    "shot_freq_hz=22.00\n"
+                    "lt_bleed=0.08\n\n"
                     "[Weapon.Rifle]\n"
                     "aim_pull=0.28\n"
                     "aim_lock=0.30\n"
                     "trigger_pull=0.20\n"
                     "trigger_wall=0.26\n"
-                    "shot_gain=0.90\n"
-                    "shot_ms=85\n"
-                    "shot_freq_hz=16.00\n"
-                    "lt_bleed=0.22\n\n"
+                    "shot_gain=1.15\n"
+                    "shot_ms=90\n"
+                    "shot_freq_hz=14.00\n"
+                    "lt_bleed=0.10\n\n"
                     "[Weapon.Shotgun]\n"
                     "aim_pull=0.34\n"
                     "aim_lock=0.36\n"
                     "trigger_pull=0.26\n"
                     "trigger_wall=0.34\n"
-                    "shot_gain=1.00\n"
-                    "shot_ms=145\n"
-                    "shot_freq_hz=10.00\n"
-                    "lt_bleed=0.42\n\n"
+                    "shot_gain=1.30\n"
+                    "shot_ms=165\n"
+                    "shot_freq_hz=8.00\n"
+                    "lt_bleed=0.16\n\n"
                     "[Weapon.Sniper]\n"
                     "aim_pull=0.38\n"
                     "aim_lock=0.40\n"
                     "trigger_pull=0.24\n"
                     "trigger_wall=0.34\n"
-                    "shot_gain=1.00\n"
-                    "shot_ms=135\n"
-                    "shot_freq_hz=10.00\n"
-                    "lt_bleed=0.36\n\n"
+                    "shot_gain=1.30\n"
+                    "shot_ms=155\n"
+                    "shot_freq_hz=8.00\n"
+                    "lt_bleed=0.14\n\n"
                     "[Weapon.Heavy]\n"
                     "aim_pull=0.42\n"
                     "aim_lock=0.42\n"
                     "trigger_pull=0.28\n"
                     "trigger_wall=0.35\n"
-                    "shot_gain=1.00\n"
-                    "shot_ms=150\n"
-                    "shot_freq_hz=11.00\n"
-                    "lt_bleed=0.45\n"
+                    "shot_gain=1.35\n"
+                    "shot_ms=160\n"
+                    "shot_freq_hz=10.00\n"
+                    "lt_bleed=0.18\n"
                 );
                 fclose(f);
                 LogFmt("Created default config: %s", g_ini_path.c_str());
             }
         } else {
             UINT ver = GetPrivateProfileIntA("General", "weapons_preset_ver", 1, g_ini_path.c_str());
-            if (ver < 4) {
+            if (ver < 5) {
                 if (ver < 3) {
                     WriteIniFloat("Weapons", "aim_pull_gain",     c.flat_weapon.aim_pull);
                     WriteIniFloat("Weapons", "aim_lock_gain",     c.flat_weapon.aim_lock);
                     WriteIniFloat("Weapons", "aim_hold_gain",     c.aim_hold_gain);
                     WriteIniFloat("Weapons", "trigger_pull_gain", c.flat_weapon.trigger_pull);
                     WriteIniFloat("Weapons", "trigger_wall_gain", c.flat_weapon.trigger_wall);
-                    WriteIniFloat("Weapons", "shot_gain",         c.flat_weapon.shot_gain);
                 }
-                WritePrivateProfileStringA("General", "weapons_preset_ver", "4", g_ini_path.c_str());
-                LogFmt("Upgraded impulse.ini to preset v4 (per-class weapon profiles + hot-reload)");
+                WriteIniFloat("Weapons", "shot_gain", c.flat_weapon.shot_gain);
+                UpgradeWeaponRecoilIni("Weapon.Pistol",  c.wp_pistol);
+                UpgradeWeaponRecoilIni("Weapon.SMG",     c.wp_smg);
+                UpgradeWeaponRecoilIni("Weapon.Rifle",   c.wp_rifle);
+                UpgradeWeaponRecoilIni("Weapon.Shotgun", c.wp_shotgun);
+                UpgradeWeaponRecoilIni("Weapon.Sniper",  c.wp_sniper);
+                UpgradeWeaponRecoilIni("Weapon.Heavy",   c.wp_heavy);
+                WritePrivateProfileStringA("General", "weapons_preset_ver", "5", g_ini_path.c_str());
+                LogFmt("Upgraded impulse.ini to preset v5 (RT-focused gunfire, minimal LT recoil echo)");
             }
         }
     }
@@ -1562,7 +1575,7 @@ static void ImpulseLoop() {
     float    prev_low        = 0.0f;
     float    prev_high       = 0.0f;
 
-    float    shot_phase      = 0.0f;
+    float    shot_phase      = 0.0f; // [0..1) sawtooth kick cycle for auto-fire on RT
     float    grain_phase     = 0.0f;
     float    lt_tex_phase    = 0.0f;
     float    rt_tex_phase    = 0.0f;
@@ -1583,6 +1596,7 @@ static void ImpulseLoop() {
     uint64_t rt_moving_until = 0;
 
     Pulse aim_lock_pulse{};
+    Pulse lt_recoil_pulse{};
     Pulse rt_wall_pulse{};
     Pulse shot_pulse{};
     Pulse foot_impact_pulse{};
@@ -1601,11 +1615,13 @@ static void ImpulseLoop() {
         aim_locked      = false;
         rt_wall_passed  = false;
         rt_fired        = false;
+        shot_phase      = 0.0f;
         lt_moving_until = 0;
         rt_moving_until = 0;
         lt_pull_smooth  = 0.0f;
         rt_pull_smooth  = 0.0f;
         aim_lock_pulse  = {};
+        lt_recoil_pulse = {};
         rt_wall_pulse   = {};
     };
 
@@ -1740,7 +1756,7 @@ static void ImpulseLoop() {
                         out_rt = std::max(out_rt, surface_lvl);
                     } else {
                         // ---------------------------------------------------
-                        // ON FOOT: per-class weapon profiles + impacts
+                        // ON FOOT: RT-focused gunfire + LT aiming w/ minimal recoil echo
                         // ---------------------------------------------------
                         high_hold_ms = 0;
                         surface_smooth = 0.0f;
@@ -1764,7 +1780,7 @@ static void ImpulseLoop() {
                         if (is_firearm) {
                             const WeaponProfile& prof = cfg.ProfileFor(wcls);
 
-                            // Left trigger (LT): progressive aiming pull + class-specific lock-in click
+                            // Left trigger (LT): aiming resistance + lock-in click only (silent when held still)
                             if (lt_in < 0.04f) {
                                 lt_peak = 0.0f;
                                 lt_moving_until = 0;
@@ -1850,23 +1866,40 @@ static void ImpulseLoop() {
                             }
                             out_rt = std::max(out_rt, rt_pull_smooth);
 
-                            // Weapon shots (single-shot + class-tuned automatic recoil)
+                            // Gunfire: primary punchy kick on RT, minimal recoil echo on LT
                             if (rt_held && total_rumble > 0.08f && prof.shot_gain > 0.0f) {
                                 rt_fired = true;
-                                if (delta_high > 0.06f || delta_low > 0.10f) {
-                                    float power = std::clamp(total_rumble * prof.shot_gain, 0.25f, 1.0f);
+                                bool shot_spike = (delta_high > 0.04f || delta_low > 0.06f);
+                                if (shot_spike) {
+                                    float rumble_boost = std::pow(std::clamp(total_rumble, 0.0f, 1.0f), 0.72f);
+                                    float power = std::clamp(rumble_boost * prof.shot_gain, 0.40f, 1.0f);
                                     shot_pulse = Pulse::start_pulse(now, prof.shot_ms, power);
                                 }
-                                if (total_rumble > 0.10f) {
-                                    shot_phase += TAU * prof.shot_freq_hz * dt;
-                                    if (shot_phase > TAU) shot_phase -= TAU;
-                                    float mod = 0.65f + 0.35f * std::sin(shot_phase);
-                                    float sustained = std::clamp((game_high * 0.65f + game_low * 0.25f) * prof.shot_gain * mod, 0.0f, 0.85f);
-                                    out_rt = std::max(out_rt, sustained);
-                                }
+
+                                // Sharp decaying sawtooth kick cycle so bursts feel like distinct shots
+                                shot_phase += prof.shot_freq_hz * dt;
+                                if (shot_phase >= 1.0f) shot_phase -= std::floor(shot_phase);
+                                float kick = 0.38f + 0.62f * std::pow(std::clamp(1.0f - shot_phase, 0.0f, 1.0f), 1.8f);
+                                float base_rumble = std::max(game_high * 0.75f + game_low * 0.35f, total_rumble * 0.80f);
+                                float boosted = std::pow(std::clamp(base_rumble, 0.0f, 1.0f), 0.75f);
+                                float sustained = std::clamp(boosted * prof.shot_gain * kick, 0.0f, 1.0f);
+                                out_rt = std::max(out_rt, sustained);
+
+                                // Minimal recoil echo on LT while aiming & firing (never overpowers RT)
                                 if (lt_held && prof.lt_bleed > 0.0f) {
-                                    out_lt = std::max(out_lt, std::clamp(total_rumble * prof.lt_bleed, 0.0f, prof.lt_bleed + 0.05f));
+                                    if (shot_spike) {
+                                        uint64_t lt_ms = std::min<uint64_t>(prof.shot_ms / 2 + 12, 65);
+                                        float lt_pow = std::clamp(total_rumble * prof.lt_bleed, 0.0f, prof.lt_bleed);
+                                        if (lt_pow >= 0.04f) {
+                                            lt_recoil_pulse = Pulse::start_pulse(now, lt_ms, lt_pow);
+                                        }
+                                    }
+                                    float lt_cont = std::clamp(total_rumble * prof.lt_bleed * 0.65f, 0.0f, prof.lt_bleed);
+                                    out_lt = std::max(out_lt, lt_cont);
                                 }
+                            } else {
+                                // Reset phase so the next burst or tap starts right on the peak kick
+                                shot_phase = 0.0f;
                             }
                         } else {
                             // Unarmed, melee, throwables, and tools: no fake firearm trigger feel
@@ -1880,12 +1913,13 @@ static void ImpulseLoop() {
                             foot_impact_pulse = Pulse::start_pulse(now, 160, power);
                         }
 
-                        out_lt = std::max({ out_lt, aim_lock_pulse.at(now), foot_impact_pulse.at(now) });
+                        out_lt = std::max({ out_lt, aim_lock_pulse.at(now), lt_recoil_pulse.at(now), foot_impact_pulse.at(now) });
                         out_rt = std::max({ out_rt, rt_wall_pulse.at(now), shot_pulse.at(now), foot_impact_pulse.at(now) });
                     }
                 } else {
-                    if (rt_in > 0.20f && total_rumble > 0.08f && (delta_high > 0.06f || delta_low > 0.10f)) {
-                        shot_pulse = Pulse::start_pulse(now, 80, std::clamp(total_rumble * cfg.flat_weapon.shot_gain, 0.25f, 1.0f));
+                    if (rt_in > 0.20f && total_rumble > 0.08f && (delta_high > 0.04f || delta_low > 0.06f)) {
+                        float rumble_boost = std::pow(std::clamp(total_rumble, 0.0f, 1.0f), 0.72f);
+                        shot_pulse = Pulse::start_pulse(now, 90, std::clamp(rumble_boost * cfg.flat_weapon.shot_gain, 0.40f, 1.0f));
                     }
                     out_rt = shot_pulse.at(now);
                 }
