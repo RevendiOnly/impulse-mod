@@ -3,31 +3,37 @@
 #include <windows.h>
 #include <xinput.h>
 #include <tlhelp32.h>
+#include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Gaming.Input.h>
+#include <MinHook.h>
 #include <atomic>
-#include <thread>
-#include <chrono>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <string>
 
 using namespace winrt;
 using namespace Windows::Gaming::Input;
 
 // ---------------------------------------------------------------------------
-// Конфигурация
+// Конфигурация (базовые параметры из impulse.rs + стрельба)
 // ---------------------------------------------------------------------------
 struct Config {
-    float gain = 1.0f;
-    float abs_freq_hz = 15.0f;
+    float gain          = 1.0f;
+    float abs_freq_hz   = 15.0f;
+    float shot_freq_hz  = 18.0f;
     float abs_min_brake = 0.55f;
-    float abs_gain = 0.30f;
-    float brake_gain = 0.14f;
-    float shot_gain = 0.90f;
-    float impact_gain = 0.65f;
-    float motor_floor = 0.08f;
-    float max_trigger = 1.0f;
+    float abs_gain      = 0.35f;
+    float brake_gain    = 0.16f;
+    float shot_gain     = 0.95f;
+    float impact_gain   = 0.70f;
+    float motor_floor   = 0.08f;
+    float max_trigger   = 1.0f;
 };
 
 static constexpr float TAU = 6.28318530717958647692f;
@@ -55,16 +61,6 @@ static float shape(float v, const Config& c) {
     return std::clamp(std::max(v, c.motor_floor), 0.0f, c.max_trigger);
 }
 
-// ---------------------------------------------------------------------------
-// Глобальное состояние
-// ---------------------------------------------------------------------------
-static std::atomic<bool>     g_running{ true };
-static std::atomic<bool>     g_hook_received_data{ false };
-static std::atomic<uint32_t> g_game_low{ 0 };
-static std::atomic<uint32_t> g_game_high{ 0 };
-static std::atomic<uint64_t> g_last_rumble_ms{ 0 };
-static std::thread           g_worker;
-
 static uint64_t now_ms() {
     static auto start = std::chrono::steady_clock::now();
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -72,95 +68,169 @@ static uint64_t now_ms() {
     ).count();
 }
 
-static float load_f32(const std::atomic<uint32_t>& a) {
-    uint32_t bits = a.load(std::memory_order_relaxed);
-    float val;
-    memcpy(&val, &bits, sizeof(val));
-    return val;
+// ---------------------------------------------------------------------------
+// Потокобезопасный лог рядом с самой DLL/ASI
+// ---------------------------------------------------------------------------
+static std::string      g_log_path = "impulse_log.txt";
+static CRITICAL_SECTION g_log_cs;
+static bool             g_log_cs_init = false;
+
+static void InitLogPath(HMODULE hMod) {
+    char path[MAX_PATH]{};
+    if (GetModuleFileNameA(hMod, path, MAX_PATH) > 0) {
+        std::string s(path);
+        size_t pos = s.find_last_of("\\/");
+        if (pos != std::string::npos) {
+            g_log_path = s.substr(0, pos + 1) + "impulse_log.txt";
+        }
+    }
 }
 
-static void store_f32(std::atomic<uint32_t>& a, float v) {
-    uint32_t bits;
-    memcpy(&bits, &v, sizeof(bits));
-    a.store(bits, std::memory_order_relaxed);
+static void ResetLogFile() {
+    if (!g_log_cs_init) return;
+    EnterCriticalSection(&g_log_cs);
+    FILE* f = nullptr;
+    if (fopen_s(&f, g_log_path.c_str(), "w") == 0 && f) {
+        fprintf(f, "--- ImpulseTriggersMod log ---\n");
+        fclose(f);
+    }
+    LeaveCriticalSection(&g_log_cs);
+}
+
+static void LogFmt(const char* fmt, ...) {
+    if (!g_log_cs_init) return;
+    EnterCriticalSection(&g_log_cs);
+    FILE* f = nullptr;
+    if (fopen_s(&f, g_log_path.c_str(), "a") == 0 && f) {
+        va_list args;
+        va_start(args, fmt);
+        fprintf(f, "[%llu ms] ", static_cast<unsigned long long>(now_ms()));
+        vfprintf(f, fmt, args);
+        fprintf(f, "\n");
+        va_end(args);
+        fclose(f);
+    }
+    LeaveCriticalSection(&g_log_cs);
 }
 
 // ---------------------------------------------------------------------------
-// Перехват XInputSetState во всех загруженных модулях процесса
+// Глобальное состояние
+// ---------------------------------------------------------------------------
+static HMODULE            g_hModule = nullptr;
+static HANDLE             g_thread  = nullptr;
+static std::atomic<bool>  g_running{ false };
+static std::atomic<bool>  g_wgi_driving{ false };
+static std::atomic<bool>  g_hook_fired{ false };
+static std::atomic<bool>  g_nonzero_logged{ false };
+static std::atomic<float> g_game_low{ 0.0f };
+static std::atomic<float> g_game_high{ 0.0f };
+
+// ---------------------------------------------------------------------------
+// Безопасные MinHook-трамплины для XInputSetState (до 4 разных DLL)
 // ---------------------------------------------------------------------------
 using XInputSetState_t = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
-static XInputSetState_t g_orig_XInputSetState = nullptr;
 
-DWORD WINAPI Hooked_XInputSetState(DWORD dwUserIndex, XINPUT_VIBRATION* pVibration) {
+static constexpr int     MAX_HOOKS = 4;
+static void*             g_hooked_targets[MAX_HOOKS]{};
+static XInputSetState_t  g_orig_funcs[MAX_HOOKS]{};
+static int               g_hook_count = 0;
+
+static DWORD HandleXInputSetState(int idx, DWORD dwUserIndex, XINPUT_VIBRATION* pVibration) {
     if (dwUserIndex == 0 && pVibration) {
-        g_hook_received_data.store(true, std::memory_order_relaxed);
-        float low  = static_cast<float>(pVibration->wLeftMotorSpeed) / 65535.0f;
-        float high = static_cast<float>(pVibration->wRightMotorSpeed) / 65535.0f;
-        store_f32(g_game_low, std::clamp(low, 0.0f, 1.0f));
-        store_f32(g_game_high, std::clamp(high, 0.0f, 1.0f));
-        if (low > 0.01f || high > 0.01f) {
-            g_last_rumble_ms.store(now_ms(), std::memory_order_relaxed);
+        float low  = std::clamp(static_cast<float>(pVibration->wLeftMotorSpeed) / 65535.0f, 0.0f, 1.0f);
+        float high = std::clamp(static_cast<float>(pVibration->wRightMotorSpeed) / 65535.0f, 0.0f, 1.0f);
+
+        g_game_low.store(low, std::memory_order_relaxed);
+        g_game_high.store(high, std::memory_order_relaxed);
+
+        if (!g_hook_fired.exchange(true, std::memory_order_acq_rel)) {
+            LogFmt("SUCCESS: XInputSetState[%d] called! low=%.3f high=%.3f", idx, low, high);
         }
-        // Не глушим оригинальную вибрацию, пока наш цикл не возьмёт управление
-        return ERROR_SUCCESS;
-    }
-    return g_orig_XInputSetState ? g_orig_XInputSetState(dwUserIndex, pVibration) : ERROR_SUCCESS;
-}
+        if ((low > 0.01f || high > 0.01f) && !g_nonzero_logged.exchange(true, std::memory_order_relaxed)) {
+            LogFmt("SUCCESS: Non-zero rumble captured! low=%.3f high=%.3f", low, high);
+        }
 
-void InstallIATHook(HMODULE module, const char* dllName, const char* funcName, void* hookFunc, void** origFunc) {
-    if (!module || module == GetModuleHandle(nullptr)) {
-        // Для главного модуля не выходим
-    }
-    auto base = reinterpret_cast<uint8_t*>(module);
-    auto dos  = reinterpret_cast<PIMAGE_DOS_HEADER>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
-    auto nt = reinterpret_cast<PIMAGE_NT_HEADERS>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
-
-    auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir.VirtualAddress) return;
-
-    auto imp = reinterpret_cast<PIMAGE_IMPORT_DESCRIPTOR>(base + dir.VirtualAddress);
-    for (; imp->Name; ++imp) {
-        const char* name = reinterpret_cast<const char*>(base + imp->Name);
-        if (_stricmp(name, dllName) != 0) continue;
-
-        if (!imp->OriginalFirstThunk || !imp->FirstThunk) continue;
-        auto origThunk = reinterpret_cast<PIMAGE_THUNK_DATA>(base + imp->OriginalFirstThunk);
-        auto thunk     = reinterpret_cast<PIMAGE_THUNK_DATA>(base + imp->FirstThunk);
-        for (; origThunk->u1.AddressOfData; ++origThunk, ++thunk) {
-            if (origThunk->u1.Ordinal & IMAGE_ORDINAL_FLAG) continue;
-            auto importByName = reinterpret_cast<PIMAGE_IMPORT_BY_NAME>(base + origThunk->u1.AddressOfData);
-            if (strcmp(importByName->Name, funcName) != 0) continue;
-
-            if (thunk->u1.Function == reinterpret_cast<ULONG_PTR>(hookFunc)) return;
-
-            DWORD oldProt;
-            if (VirtualProtect(&thunk->u1.Function, sizeof(void*), PAGE_READWRITE, &oldProt)) {
-                if (origFunc && !*origFunc) {
-                    *origFunc = reinterpret_cast<void*>(thunk->u1.Function);
-                }
-                thunk->u1.Function = reinterpret_cast<ULONG_PTR>(hookFunc);
-                VirtualProtect(&thunk->u1.Function, sizeof(void*), oldProt, &oldProt);
-            }
-            return;
+        // Берём управление только когда WGI реально ведёт единственный геймпад
+        if (g_wgi_driving.load(std::memory_order_acquire)) {
+            return ERROR_SUCCESS;
         }
     }
+
+    auto orig = g_orig_funcs[idx];
+    return orig ? orig(dwUserIndex, pVibration) : ERROR_DEVICE_NOT_CONNECTED;
 }
 
-void HookAllModules() {
+static DWORD WINAPI Hooked_XInput_0(DWORD u, XINPUT_VIBRATION* v) { return HandleXInputSetState(0, u, v); }
+static DWORD WINAPI Hooked_XInput_1(DWORD u, XINPUT_VIBRATION* v) { return HandleXInputSetState(1, u, v); }
+static DWORD WINAPI Hooked_XInput_2(DWORD u, XINPUT_VIBRATION* v) { return HandleXInputSetState(2, u, v); }
+static DWORD WINAPI Hooked_XInput_3(DWORD u, XINPUT_VIBRATION* v) { return HandleXInputSetState(3, u, v); }
+
+static void* const g_detours[MAX_HOOKS] = {
+    reinterpret_cast<void*>(Hooked_XInput_0),
+    reinterpret_cast<void*>(Hooked_XInput_1),
+    reinterpret_cast<void*>(Hooked_XInput_2),
+    reinterpret_cast<void*>(Hooked_XInput_3),
+};
+
+static bool AlreadyHooked(void* fn) {
+    for (int i = 0; i < g_hook_count; ++i) {
+        if (g_hooked_targets[i] == fn) return true;
+    }
+    return false;
+}
+
+static void HookAllXInputDlls() {
     const char* dlls[] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll", "XInputUap.dll" };
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
+    for (const char* name : dlls) {
+        if (g_hook_count >= MAX_HOOKS) break;
+        HMODULE mod = GetModuleHandleA(name);
+        if (!mod) continue;
+
+        void* fn = reinterpret_cast<void*>(GetProcAddress(mod, "XInputSetState"));
+        if (!fn || AlreadyHooked(fn)) continue;
+
+        int slot = g_hook_count;
+        MH_STATUS st = MH_CreateHook(fn, g_detours[slot], reinterpret_cast<void**>(&g_orig_funcs[slot]));
+        if (st == MH_OK) {
+            st = MH_EnableHook(fn);
+            if (st == MH_OK) {
+                g_hooked_targets[slot] = fn;
+                g_hook_count++;
+                LogFmt("Hooked XInputSetState in %s (slot %d)", name, slot);
+            } else {
+                LogFmt("MH_EnableHook failed for %s: status=%d", name, static_cast<int>(st));
+            }
+        } else {
+            LogFmt("MH_CreateHook failed for %s: status=%d", name, static_cast<int>(st));
+        }
+    }
+}
+
+static void LogProcessAndInputModules() {
+    char exePath[MAX_PATH]{};
+    GetModuleFileNameA(nullptr, exePath, MAX_PATH);
+    LogFmt("Process EXE: %s", exePath);
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
     if (snap == INVALID_HANDLE_VALUE) return;
 
     MODULEENTRY32W me{};
     me.dwSize = sizeof(me);
     if (Module32FirstW(snap, &me)) {
         do {
-            for (const char* d : dlls) {
-                InstallIATHook(me.hModule, d, "XInputSetState",
-                    reinterpret_cast<void*>(Hooked_XInputSetState),
-                    reinterpret_cast<void**>(&g_orig_XInputSetState));
+            std::string lower;
+            for (const wchar_t* p = me.szModule; *p; ++p) {
+                wchar_t c = *p;
+                if (c >= L'A' && c <= L'Z') c = c - L'A' + L'a';
+                lower.push_back(c < 128 ? static_cast<char>(c) : '?');
+            }
+            if (lower.find("xinput") != std::string::npos ||
+                lower.find("sdl") != std::string::npos ||
+                lower.find("gameinput") != std::string::npos ||
+                lower.find("dinput") != std::string::npos ||
+                lower.find("gaming") != std::string::npos ||
+                lower.find("vodka") != std::string::npos) {
+                LogFmt("Loaded input/engine module: %s", lower.c_str());
             }
         } while (Module32NextW(snap, &me));
     }
@@ -168,110 +238,204 @@ void HookAllModules() {
 }
 
 // ---------------------------------------------------------------------------
-// Основной цикл
+// Основной цикл (~83 Гц, шаг 12 мс)
 // ---------------------------------------------------------------------------
-void ImpulseLoop() {
-    init_apartment();
-    Config cfg{};
+static void ImpulseLoop() {
+    ResetLogFile();
 
-    float prev_low = 0.0f;
+    bool com_ok = false;
+    try {
+        init_apartment(apartment_type::multi_threaded);
+        com_ok = true;
+    } catch (const hresult_error& e) {
+        LogFmt("WinRT init_apartment warning: hr=0x%08X", static_cast<unsigned>(e.code()));
+    } catch (...) {
+        LogFmt("WinRT init_apartment unknown error");
+    }
+
+    MH_STATUS mh = MH_Initialize();
+    LogFmt("MH_Initialize status=%d", static_cast<int>(mh));
+
+    LogProcessAndInputModules();
+    HookAllXInputDlls();
+
+    Config cfg{};
+    Gamepad pad{ nullptr };
+
+    float prev_low  = 0.0f;
     float prev_high = 0.0f;
     float abs_phase = 0.0f;
+    float shot_phase = 0.0f;
 
     Pulse shot_pulse{};
     Pulse impact_pulse{};
 
     uint64_t prev_ms = now_ms();
-    int hook_retry = 0;
+    uint64_t last_pad_check = 0;
+    uint64_t last_hook_scan = 0;
+    bool logged_pad_state = false;
+    bool logged_modules_late = false;
 
     while (g_running.load(std::memory_order_acquire)) {
-        // Периодически проверяем все модули (если XInput подгрузился позже)
-        if (!g_hook_received_data.load(std::memory_order_relaxed) && (hook_retry++ % 120 == 0)) {
-            HookAllModules();
-        }
-
         uint64_t now = now_ms();
         float dt = static_cast<float>(now - prev_ms) / 1000.0f;
         if (dt <= 0.0001f || dt > 0.15f) dt = 0.012f;
         prev_ms = now;
 
-        auto gamepads = Gamepad::Gamepads();
-        if (gamepads.Size() == 1 && g_hook_received_data.load(std::memory_order_relaxed)) {
-            auto pad = gamepads.GetAt(0);
-            auto reading = pad.GetCurrentReading();
-
-            float game_low  = load_f32(g_game_low);
-            float game_high = load_f32(g_game_high);
-            float lt_in = static_cast<float>(reading.LeftTrigger);
-            float rt_in = static_cast<float>(reading.RightTrigger);
-
-            bool aiming   = lt_in > 0.25f;
-            bool shooting = rt_in > 0.25f;
-
-            float delta_high = std::max(0.0f, game_high - prev_high);
-            float delta_low  = std::max(0.0f, game_low - prev_low);
-
-            float out_lt = 0.0f;
-            float out_rt = 0.0f;
-
-            // 1. Выстрел (RT нажат + реальная вибрация от игры)
-            if (shooting && (delta_high > 0.08f || delta_low > 0.12f)) {
-                float power = std::clamp(std::max(game_high, game_low) * cfg.shot_gain, 0.25f, 1.0f);
-                shot_pulse = Pulse::start_pulse(now, 75, power);
+        // Повторно ищем подгрузившиеся XInput DLL, пока хук не сработал
+        if (!g_hook_fired.load(std::memory_order_relaxed) && (now - last_hook_scan >= 1000)) {
+            last_hook_scan = now;
+            HookAllXInputDlls();
+            if (!logged_modules_late && now >= 5000) {
+                logged_modules_late = true;
+                LogFmt("5s check: re-scanning loaded input modules...");
+                LogProcessAndInputModules();
             }
-
-            // 2. Удар / авария (резкий скачок вибрации от игры)
-            if (!shooting && (delta_low > 0.30f || delta_high > 0.30f)) {
-                float power = std::clamp(std::max(game_low, game_high) * cfg.impact_gain, 0.25f, 0.90f);
-                impact_pulse = Pulse::start_pulse(now, 200, power);
-            }
-
-            // 3. Тормоз / ABS (только при зажатом LT и реальной вибрации игры)
-            if (lt_in > cfg.abs_min_brake && game_low > 0.15f) {
-                abs_phase += TAU * cfg.abs_freq_hz * dt;
-                if (abs_phase > TAU) abs_phase -= TAU;
-                out_lt = std::max(out_lt, cfg.abs_gain * lt_in * (0.5f + 0.5f * std::sin(abs_phase)));
-            } else if (aiming && game_low > 0.05f) {
-                out_lt = std::max(out_lt, cfg.brake_gain * lt_in);
-            }
-
-            out_lt = std::max({ out_lt, impact_pulse.at(now) });
-            out_rt = std::max({ out_rt, shot_pulse.at(now), impact_pulse.at(now) });
-
-            // Передаём ВСЕ 4 мотора, только когда хук реально получает данные от игры
-            GamepadVibration vib{};
-            vib.LeftMotor    = game_low;
-            vib.RightMotor   = game_high;
-            vib.LeftTrigger  = shape(out_lt, cfg);
-            vib.RightTrigger = shape(out_rt, cfg);
-            pad.Vibration(vib);
-
-            prev_low  = game_low;
-            prev_high = game_high;
         }
 
-        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        // Раз в 2 секунды проверяем наличие ровно 1 геймпада в WGI (как в impulse.rs)
+        if (now - last_pad_check >= 2000 || !logged_pad_state) {
+            last_pad_check = now;
+            try {
+                auto pads = Gamepad::Gamepads();
+                uint32_t count = pads.Size();
+                if (count == 1) {
+                    pad = pads.GetAt(0);
+                    if (!g_wgi_driving.exchange(true, std::memory_order_acq_rel) || !logged_pad_state) {
+                        LogFmt("WGI gamepad active (count=1)");
+                    }
+                } else {
+                    pad = nullptr;
+                    if (g_wgi_driving.exchange(false, std::memory_order_acq_rel) || !logged_pad_state) {
+                        LogFmt("WGI waiting for 1 gamepad (current count=%u)", count);
+                    }
+                }
+                logged_pad_state = true;
+            } catch (const hresult_error& e) {
+                pad = nullptr;
+                g_wgi_driving.store(false, std::memory_order_release);
+                LogFmt("WGI enumerate error: hr=0x%08X", static_cast<unsigned>(e.code()));
+            } catch (...) {
+                pad = nullptr;
+                g_wgi_driving.store(false, std::memory_order_release);
+            }
+        }
+
+        if (pad && g_hook_fired.load(std::memory_order_acquire)) {
+            try {
+                auto reading = pad.GetCurrentReading();
+
+                float game_low  = g_game_low.load(std::memory_order_relaxed);
+                float game_high = g_game_high.load(std::memory_order_relaxed);
+                float total_rumble = std::max(game_low, game_high);
+
+                float lt_in = static_cast<float>(reading.LeftTrigger);
+                float rt_in = static_cast<float>(reading.RightTrigger);
+
+                bool lt_held = lt_in > 0.20f;
+                bool rt_held = rt_in > 0.20f;
+
+                float delta_high = std::max(0.0f, game_high - prev_high);
+                float delta_low  = std::max(0.0f, game_low - prev_low);
+
+                float out_lt = 0.0f;
+                float out_rt = 0.0f;
+
+                // 1. Правый курок (выстрелы одиночные + очереди, пробуксовка/газ при вибрации)
+                if (rt_held && total_rumble > 0.04f) {
+                    if (delta_high > 0.05f || delta_low > 0.08f) {
+                        float power = std::clamp(total_rumble * cfg.shot_gain, 0.25f, 1.0f);
+                        shot_pulse = Pulse::start_pulse(now, 75, power);
+                    }
+                    // Непрерывная отдача для автоматического огня и пробуксовки
+                    shot_phase += TAU * cfg.shot_freq_hz * dt;
+                    if (shot_phase > TAU) shot_phase -= TAU;
+                    float mod = 0.65f + 0.35f * std::sin(shot_phase);
+                    float sustained = std::clamp((game_high * 0.65f + game_low * 0.25f) * mod, 0.0f, 0.78f);
+                    out_rt = std::max(out_rt, sustained);
+                }
+
+                // 2. Сильные удары / аварии / взрывы — на оба курка (даже при зажатом газе)
+                if (delta_low > 0.25f || delta_high > 0.30f) {
+                    float power = std::clamp(total_rumble * cfg.impact_gain, 0.25f, 0.90f);
+                    impact_pulse = Pulse::start_pulse(now, 180, power);
+                }
+
+                // 3. Левый курок (тормоз / 15 Гц ABS / отдача при стрельбе из прицела)
+                if (lt_in > cfg.abs_min_brake && game_low > 0.12f) {
+                    abs_phase += TAU * cfg.abs_freq_hz * dt;
+                    if (abs_phase > TAU) abs_phase -= TAU;
+                    out_lt = std::max(out_lt, cfg.abs_gain * lt_in * (0.5f + 0.5f * std::sin(abs_phase)));
+                } else if (lt_held && total_rumble > 0.06f) {
+                    float scale = std::clamp(total_rumble * 1.8f, 0.3f, 1.0f);
+                    out_lt = std::max(out_lt, cfg.brake_gain * lt_in * scale);
+                }
+
+                out_lt = std::max({ out_lt, impact_pulse.at(now) });
+                out_rt = std::max({ out_rt, shot_pulse.at(now), impact_pulse.at(now) });
+
+                GamepadVibration vib{};
+                vib.LeftMotor    = game_low;
+                vib.RightMotor   = game_high;
+                vib.LeftTrigger  = shape(out_lt, cfg);
+                vib.RightTrigger = shape(out_rt, cfg);
+                pad.Vibration(vib);
+
+                prev_low  = game_low;
+                prev_high = game_high;
+            } catch (...) {
+                pad = nullptr;
+                g_wgi_driving.store(false, std::memory_order_release);
+            }
+        }
+
+        Sleep(12);
     }
 
-    auto gamepads = Gamepad::Gamepads();
-    if (gamepads.Size() == 1 && g_hook_received_data.load(std::memory_order_relaxed)) {
-        GamepadVibration zero{};
-        gamepads.GetAt(0).Vibration(zero);
+    if (pad && g_hook_fired.load(std::memory_order_relaxed)) {
+        try {
+            GamepadVibration zero{};
+            pad.Vibration(zero);
+        } catch (...) {}
     }
 
-    uninit_apartment();
+    MH_DisableHook(MH_ALL_HOOKS);
+    MH_Uninitialize();
+    if (com_ok) {
+        uninit_apartment();
+    }
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
+static DWORD WINAPI WorkerThread(LPVOID) {
+    ImpulseLoop();
+    return 0;
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
     switch (reason) {
     case DLL_PROCESS_ATTACH:
+        g_hModule = hModule;
         DisableThreadLibraryCalls(hModule);
+        InitializeCriticalSection(&g_log_cs);
+        g_log_cs_init = true;
+        InitLogPath(hModule);
         g_running.store(true, std::memory_order_release);
-        g_worker = std::thread(ImpulseLoop);
+        g_thread = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
         break;
     case DLL_PROCESS_DETACH:
         g_running.store(false, std::memory_order_release);
-        if (g_worker.joinable()) g_worker.join();
+        // При завершении процесса (lpReserved != nullptr) не ждём поток, чтобы не поймать Loader Lock deadlock
+        if (lpReserved == nullptr) {
+            if (g_thread) {
+                WaitForSingleObject(g_thread, 500);
+                CloseHandle(g_thread);
+                g_thread = nullptr;
+            }
+            if (g_log_cs_init) {
+                DeleteCriticalSection(&g_log_cs);
+                g_log_cs_init = false;
+            }
+        }
         break;
     }
     return TRUE;
