@@ -28,14 +28,14 @@ using namespace Windows::Gaming::Input;
 static constexpr float TAU = 6.28318530717958647692f;
 
 // ---------------------------------------------------------------------------
-// Конфигурация (автоматически читается/обновляется в impulse.ini рядом с модом)
+// Configuration (automatically read/updated in impulse.ini next to the mod)
 // ---------------------------------------------------------------------------
 struct Config {
     float gain                = 1.00f;
     float motor_floor         = 0.08f;
     float max_trigger         = 1.00f;
 
-    // Торможение / ABS (LT)
+    // Braking / ABS (LT)
     float brake_gain          = 0.14f;
     float abs_freq_hz         = 15.0f;
     float abs_min_brake       = 0.55f;
@@ -44,7 +44,7 @@ struct Config {
     float abs_min_slip_deg    = 6.0f;
     float wheel_abs_gain      = 0.36f;
 
-    // Разгон / пробуксовка / занос (RT)
+    // Launch / Wheelspin / Drift (RT)
     float launch_min_throttle = 0.75f;
     float launch_gain         = 0.45f;
     float launch_min_speed    = 1.0f;
@@ -55,23 +55,23 @@ struct Config {
     float wheel_drive_gain    = 0.55f;
     float wheel_side_gain     = 0.35f;
 
-    // Переключения, повреждения, удары, приземления
+    // Shifts, Engine Damage, Impacts, Landings
     float shift_gain          = 0.00f;
     float damage_gain         = 0.22f;
     float impact_gain         = 0.60f;
     float landing_gain        = 0.55f;
 
-    // Отклик поверхности дороги в стиле Forza
+    // Forza-style road surface feedback
     float surface_bump_gain   = 0.28f;
     float surface_grain_gain  = 0.22f;
 
-    // Пешком: упругое прицеливание и стрельба (без залипания при удержании)
-    float aim_pull_gain       = 0.28f; // Нарастающее сопротивление хода при вскидывании (LT)
-    float aim_lock_gain       = 0.30f; // Щелчок фиксации прицела на 62% хода (LT)
-    float aim_hold_gain       = 0.00f; // Остаточный вес при статичном удержании (LT, 0 = тишина)
-    float trigger_pull_gain   = 0.20f; // Натяжение свободного хода спуска (RT)
-    float trigger_wall_gain   = 0.26f; // Щелчок ступеньки до выстрела (RT)
-    float shot_gain           = 0.90f; // Отдача выстрела (RT)
+    // On-foot: progressive aiming & shooting (silent when held still)
+    float aim_pull_gain       = 0.28f; // Progressive LT resistance while aiming in
+    float aim_lock_gain       = 0.30f; // Lock-in click pulse on LT at 62% pull
+    float aim_hold_gain       = 0.00f; // Static hold rumble on LT (0.00 = silent)
+    float trigger_pull_gain   = 0.20f; // Pre-travel resistance on RT
+    float trigger_wall_gain   = 0.26f; // Crisp wall click on RT at 38% pull
+    float shot_gain           = 0.90f; // Weapon shot recoil pulse (RT)
     float shot_freq_hz        = 18.0f;
 
     bool  log_telemetry       = false;
@@ -80,7 +80,7 @@ struct Config {
 static Config g_cfg{};
 
 // ---------------------------------------------------------------------------
-// Утилиты времени и математики
+// Time and math utilities
 // ---------------------------------------------------------------------------
 static uint64_t now_ms() {
     static auto start = std::chrono::steady_clock::now();
@@ -125,7 +125,7 @@ struct Pulse {
 };
 
 // ---------------------------------------------------------------------------
-// Лог и impulse.ini рядом с модом
+// Thread-safe logging and impulse.ini next to the mod
 // ---------------------------------------------------------------------------
 static std::string      g_dir_path;
 static std::string      g_log_path = "impulse_log.txt";
@@ -197,7 +197,7 @@ static void LoadOrCreateIni() {
         FILE* f = nullptr;
         if (fopen_s(&f, g_ini_path.c_str(), "w") == 0 && f) {
             fprintf(f,
-                "; Настройки вибро-курков Xbox (значения применяются при запуске игры)\n"
+                "; Xbox Impulse Triggers settings (changes apply on next game launch)\n"
                 "[General]\n"
                 "gain=1.00\n"
                 "log_telemetry=0\n"
@@ -212,15 +212,15 @@ static void LoadOrCreateIni() {
                 "impact_gain=0.60\n"
                 "landing_gain=0.55\n\n"
                 "[Surface]\n"
-                "; Отклик на поверхность (кочки/поребрики и гравий/грунт)\n"
+                "; Road surface feedback (bumps/curbs and gravel/dirt roads)\n"
                 "surface_bump_gain=0.28\n"
                 "surface_grain_gain=0.22\n\n"
                 "[Weapons]\n"
-                "; Прицеливание (LT): сопротивление хода, щелчок фиксации, удержание (0 = тишина)\n"
+                "; Aiming (LT): pull resistance, lock-in click, static hold (0 = silent)\n"
                 "aim_pull_gain=0.28\n"
                 "aim_lock_gain=0.30\n"
                 "aim_hold_gain=0.00\n"
-                "; Стрельба (RT): ход спуска, ступенька до выстрела, отдача\n"
+                "; Shooting (RT): pre-travel pull, wall click before break, recoil\n"
                 "trigger_pull_gain=0.20\n"
                 "trigger_wall_gain=0.26\n"
                 "shot_gain=0.90\n"
@@ -266,7 +266,7 @@ static void LoadOrCreateIni() {
 }
 
 // ---------------------------------------------------------------------------
-// Адреса билда 1.0.2.1 (из scripthook.rs, impulse.rs, wheels.rs, vehicle.rs)
+// Build 1.0.2.1 RVAs (from scripthook.rs, impulse.rs, wheels.rs, vehicle.rs)
 // ---------------------------------------------------------------------------
 static constexpr uint64_t RVA_SCRIPT_UPDATE       = 0x4f677a0ULL;
 static constexpr uint8_t  UPDATE_ALL_PROLOGUE[12] = {
@@ -295,7 +295,7 @@ static constexpr NativeDef ALL_NATIVES[6] = {
     N_GET_VEHICLE_ENGINE_HEALTH,
 };
 
-// vehicle.rs
+// vehicle.rs offsets
 static constexpr uint64_t RVA_UI_FRONTEND_ACTIVE = 0x09848c01ULL;
 static constexpr uint64_t RVA_USER_PAUSE         = 0x0abbe2e0ULL;
 static constexpr uint64_t RVA_MENU_PAUSE         = 0x0abbe2e1ULL;
@@ -314,7 +314,7 @@ static constexpr uint8_t  ENTITY_TYPE_VEHICLE    = 2;
 static constexpr uint8_t  ENTITY_TYPE_PED        = 3;
 static constexpr uint32_t INVALID_HANDLE_IDX     = 0x0001ffffU;
 
-// wheels.rs
+// wheels.rs offsets
 static constexpr uint64_t RVA_COMP_WIDTH         = 0x0abbdfe4ULL;
 static constexpr uint64_t RVA_COMP_MAP           = 0x0abbdff0ULL;
 static constexpr uint64_t RVA_COMP_POOLS         = 0x0abbe000ULL;
@@ -324,7 +324,7 @@ static constexpr uint64_t RVA_WHEELS_VTABLE      = 0x6545ed0ULL;
 static constexpr size_t   MOST_WHEELS            = 16;
 
 // ---------------------------------------------------------------------------
-// Безопасное чтение памяти (ReadProcessMemory)
+// Safe memory reads via ReadProcessMemory
 // ---------------------------------------------------------------------------
 static bool ReadMem(uint64_t addr, void* out, size_t size) {
     if (addr < 0x10000ULL || (addr >> 47) != 0) return false;
@@ -359,7 +359,7 @@ static uint64_t ReadU64LE(const uint8_t* b, size_t at) {
 }
 
 // ---------------------------------------------------------------------------
-// Проверка нативов по stub_hash (из scripthook.rs)
+// Native handler verification via stub_hash (from scripthook.rs)
 // ---------------------------------------------------------------------------
 static bool StubHash(uint64_t base, uint64_t img_size, uint64_t at, uint64_t& out_hash) {
     if (at < base || at + 64 > base + img_size) return false;
@@ -408,7 +408,7 @@ static bool StubHash(uint64_t base, uint64_t img_size, uint64_t at, uint64_t& ou
 }
 
 // ---------------------------------------------------------------------------
-// Вызов игровых нативов (из scripthook.rs)
+// Script native invocation context (from scripthook.rs)
 // ---------------------------------------------------------------------------
 struct alignas(16) NativeContext {
     uint64_t* args_at;
@@ -451,7 +451,7 @@ static NativeRet CallNative(uint64_t base, uint64_t rva, const uint64_t* args, i
 }
 
 // ---------------------------------------------------------------------------
-// Чтение состояния игрока, оружия и колёс (из vehicle.rs + wheels.rs)
+// Player, weapon, and vehicle component readers (from vehicle.rs + wheels.rs)
 // ---------------------------------------------------------------------------
 static bool InPlay(uint64_t base) {
     uint8_t ui = 1, up = 1, mp = 1, sp = 1;
@@ -558,7 +558,7 @@ static bool PlayersVehicle(uint64_t base, uint64_t& out_entity, uint32_t& out_ha
 }
 
 // ---------------------------------------------------------------------------
-// Физика колёс (точный порт wheels.rs)
+// Per-wheel slip physics (ported from wheels.rs)
 // ---------------------------------------------------------------------------
 struct WheelData {
     uint64_t address = 0;
@@ -759,7 +759,7 @@ struct WheelDetector {
 };
 
 // ---------------------------------------------------------------------------
-// Модель отдачи транспорта (точный порт impulse.rs + вертикальные кочки)
+// Vehicle feedback model (ported from impulse.rs + vertical surface bumps)
 // ---------------------------------------------------------------------------
 struct VehicleSample {
     bool      valid = false;
@@ -930,7 +930,7 @@ struct VehicleEngine {
 };
 
 // ---------------------------------------------------------------------------
-// Общее атомарное состояние между потоками (скрипт <-> вывод WGI)
+// Shared atomic state between threads (script thread <-> WGI output thread)
 // ---------------------------------------------------------------------------
 static HMODULE               g_hModule = nullptr;
 static HANDLE                g_thread  = nullptr;
@@ -962,7 +962,7 @@ static WheelDetector         g_wheels{};
 static std::atomic<uint64_t> g_last_telem_log{ 0 };
 
 // ---------------------------------------------------------------------------
-// Хук SCRIPT_UPDATE (запускается на скриптовом потоке игры после апдейта)
+// SCRIPT_UPDATE hook (runs on the game's script thread right after update)
 // ---------------------------------------------------------------------------
 using ScriptUpdate_t = uint64_t(__fastcall*)(uint64_t, uint64_t, uint64_t, uint64_t,
                                              uint64_t, uint64_t, uint64_t, uint64_t);
@@ -1136,7 +1136,7 @@ static bool TryFindAndHookTitleImage() {
 }
 
 // ---------------------------------------------------------------------------
-// MinHook-трамплины для XInputSetState
+// MinHook trampolines for XInputSetState
 // ---------------------------------------------------------------------------
 using XInputSetState_t = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
 
@@ -1204,7 +1204,7 @@ static void HookAllXInputDlls() {
 }
 
 // ---------------------------------------------------------------------------
-// Главный цикл вывода на геймпад (~83 Гц, шаг 12 мс)
+// Main Windows.Gaming.Input output loop (~83 Hz, 12 ms period)
 // ---------------------------------------------------------------------------
 static void ImpulseLoop() {
     ResetLogFile();
@@ -1233,7 +1233,7 @@ static void ImpulseLoop() {
     float    lt_pull_smooth  = 0.0f;
     float    rt_pull_smooth  = 0.0f;
 
-    // Монотонные пики хода курков (ловят даже медленный ход и исключают залипание от дребезга)
+    // Monotonic trigger peaks (catch slow pulls while ignoring sensor jitter)
     float    lt_peak         = 0.0f;
     float    rt_peak         = 0.0f;
     bool     aim_locked      = false;
@@ -1348,7 +1348,7 @@ static void ImpulseLoop() {
                         surface_smooth = 0.0f;
                     } else if (in_veh) {
                         // ---------------------------------------------------
-                        // В МАШИНЕ: физика колёс + слой поверхности Forza
+                        // IN VEHICLE: live wheel physics + Forza surface layer
                         // ---------------------------------------------------
                         ResetWeaponState();
                         out_lt = g_veh_lt.load(std::memory_order_relaxed);
@@ -1394,7 +1394,7 @@ static void ImpulseLoop() {
                         out_rt = std::max(out_rt, surface_lvl);
                     } else {
                         // ---------------------------------------------------
-                        // ПЕШКОМ: упругий ход прицела (LT) + спуск и отдача (RT)
+                        // ON FOOT: progressive aim (LT) + pre-travel & recoil (RT)
                         // ---------------------------------------------------
                         high_hold_ms = 0;
                         surface_smooth = 0.0f;
@@ -1404,7 +1404,7 @@ static void ImpulseLoop() {
                         bool rt_held = rt_in > 0.20f;
 
                         if (armed) {
-                            // 1) ЛЕВЫЙ КУРОК (LT): нарастающее сопротивление по всему ходу (4%..88%) + щелчок на 62%
+                            // 1) Left trigger (LT): progressive pull (4%..88%) + lock-in click at 62%
                             if (lt_in < 0.04f) {
                                 lt_peak = 0.0f;
                                 lt_moving_until = 0;
@@ -1444,7 +1444,7 @@ static void ImpulseLoop() {
                             lt_pull_smooth = follow(lt_pull_smooth, lt_target, dt, 0.02f, lt_down_tc);
                             out_lt = std::max(out_lt, lt_pull_smooth);
 
-                            // 2) ПРАВЫЙ КУРОК (RT): упругий свободный ход до ступеньки (38%), дальше тихо до выстрела
+                            // 2) Right trigger (RT): pre-travel pull to wall click (38%), silent until shot
                             if (rt_in < 0.04f) {
                                 rt_peak = 0.0f;
                                 rt_moving_until = 0;
@@ -1493,7 +1493,7 @@ static void ImpulseLoop() {
                             ResetWeaponState();
                         }
 
-                        // 3) Стрельба (одиночные + очереди)
+                        // 3) Weapon shots (single-shot + automatic recoil)
                         if (rt_held && total_rumble > 0.08f) {
                             rt_fired = true;
                             if (delta_high > 0.06f || delta_low > 0.10f) {
@@ -1512,7 +1512,7 @@ static void ImpulseLoop() {
                             }
                         }
 
-                        // 4) Взрывы / сильные удары рядом с персонажем
+                        // 4) Explosions / heavy impacts near the player
                         if (!rt_held && (delta_low > 0.32f || delta_high > 0.38f)) {
                             float power = std::clamp(total_rumble * g_cfg.impact_gain, 0.25f, 0.85f);
                             foot_impact_pulse = Pulse::start_pulse(now, 160, power);
