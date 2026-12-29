@@ -1,0 +1,14 @@
+name: Build DLL
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+      - name: Compile
+        run: cl /std:c++20 /EHsc /LD ImpulseTriggersMod.cpp /link windowsapp.lib /OUT:ImpulseTriggersMod.dll
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ImpulseTriggersMod
+          path: ImpulseTriggersMod.dll
