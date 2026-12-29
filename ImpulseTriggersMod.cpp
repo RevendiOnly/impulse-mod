@@ -12,35 +12,95 @@
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <string>
-#include <vector>
 
 using namespace winrt;
 using namespace Windows::Gaming::Input;
 
+static constexpr float TAU = 6.28318530717958647692f;
+
 // ---------------------------------------------------------------------------
-// Конфигурация (база из impulse.rs + стрельба + фильтр передач)
+// Конфигурация (автоматически читается/создаётся в impulse.ini рядом с модом)
 // ---------------------------------------------------------------------------
 struct Config {
-    float gain                   = 1.0f;
-    float abs_freq_hz            = 15.0f;
-    float shot_freq_hz           = 18.0f;
-    float abs_min_brake          = 0.55f;
-    float abs_gain               = 0.34f;
-    float brake_gain             = 0.14f;
-    float shot_gain              = 0.95f;
-    float impact_gain            = 0.70f;
-    float motor_floor            = 0.08f;
-    float max_trigger            = 1.0f;
+    float gain               = 1.00f;
+    float motor_floor        = 0.08f;
+    float max_trigger        = 1.00f;
 
-    float shift_filter_threshold = 0.32f;
-    uint64_t shift_filter_ms     = 200;
+    // Торможение / ABS (LT)
+    float brake_gain         = 0.14f;
+    float abs_freq_hz        = 15.0f;
+    float abs_min_brake      = 0.55f;
+    float abs_gain           = 0.25f;
+    float abs_min_decel      = 3.0f;
+    float abs_min_slip_deg   = 6.0f;
+    float wheel_abs_gain     = 0.36f;
+
+    // Разгон / пробуксовка / занос (RT)
+    float launch_min_throttle = 0.75f;
+    float launch_gain         = 0.45f;
+    float launch_min_speed    = 1.0f;
+    float launch_max_speed    = 22.0f;
+    float drift_min_angle     = 8.0f;
+    float drift_gain          = 0.55f;
+    float drift_min_speed     = 8.0f;
+    float wheel_drive_gain    = 0.55f;
+    float wheel_side_gain     = 0.35f;
+
+    // Переключения, повреждения, удары, приземления
+    float shift_gain          = 0.00f; // По умолчанию выключено
+    float damage_gain         = 0.22f;
+    float impact_gain         = 0.60f;
+    float landing_gain        = 0.55f;
+
+    // Отклик поверхности дороги в стиле Forza (кочки/поребрики + гравий/грунт)
+    float surface_bump_gain   = 0.28f;
+    float surface_grain_gain  = 0.22f;
+
+    // Пешком: прицеливание и стрельба
+    float aim_click_gain      = 0.15f;
+    float shot_gain           = 0.95f;
+    float shot_freq_hz        = 18.0f;
+
+    bool  log_telemetry       = false;
 };
 
-static constexpr float TAU = 6.28318530717958647692f;
+static Config g_cfg{};
+
+// ---------------------------------------------------------------------------
+// Утилиты времени и математики
+// ---------------------------------------------------------------------------
+static uint64_t now_ms() {
+    static auto start = std::chrono::steady_clock::now();
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start
+        ).count()
+    );
+}
+
+static float eased(float v, float onset, float full) {
+    float t = std::clamp((v - onset) / (full - onset), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static float follow(float cur, float to, float dt, float up, float down) {
+    float tc = (to > cur) ? up : down;
+    return cur + (to - cur) * (1.0f - std::exp(-dt / tc));
+}
+
+static float shape(float v, const Config& c) {
+    if (std::isnan(v) || v <= 0.0f || c.gain <= 0.0f) return 0.0f;
+    v *= c.gain;
+    if (v < 0.02f) return 0.0f;
+    return std::clamp(std::max(v, c.motor_floor), 0.0f, c.max_trigger);
+}
 
 struct Pulse {
     uint64_t start = 0;
@@ -58,34 +118,24 @@ struct Pulse {
     }
 };
 
-static float shape(float v, const Config& c) {
-    if (std::isnan(v) || v <= 0.0f || c.gain <= 0.0f) return 0.0f;
-    v *= c.gain;
-    if (v < 0.02f) return 0.0f;
-    return std::clamp(std::max(v, c.motor_floor), 0.0f, c.max_trigger);
-}
-
-static uint64_t now_ms() {
-    static auto start = std::chrono::steady_clock::now();
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - start
-    ).count();
-}
-
 // ---------------------------------------------------------------------------
-// Потокобезопасный лог рядом с самой DLL/ASI
+// Лог и impulse.ini рядом с модом
 // ---------------------------------------------------------------------------
+static std::string      g_dir_path;
 static std::string      g_log_path = "impulse_log.txt";
+static std::string      g_ini_path = "impulse.ini";
 static CRITICAL_SECTION g_log_cs;
 static bool             g_log_cs_init = false;
 
-static void InitLogPath(HMODULE hMod) {
+static void InitPaths(HMODULE hMod) {
     char path[MAX_PATH]{};
     if (GetModuleFileNameA(hMod, path, MAX_PATH) > 0) {
         std::string s(path);
         size_t pos = s.find_last_of("\\/");
         if (pos != std::string::npos) {
-            g_log_path = s.substr(0, pos + 1) + "impulse_log.txt";
+            g_dir_path = s.substr(0, pos + 1);
+            g_log_path = g_dir_path + "impulse_log.txt";
+            g_ini_path = g_dir_path + "impulse.ini";
         }
     }
 }
@@ -95,7 +145,7 @@ static void ResetLogFile() {
     EnterCriticalSection(&g_log_cs);
     FILE* f = nullptr;
     if (fopen_s(&f, g_log_path.c_str(), "w") == 0 && f) {
-        fprintf(f, "--- ImpulseTriggersMod log (with memory diagnostics) ---\n");
+        fprintf(f, "--- ImpulseTriggersMod (Telemetry + Forza Surface + Weapons) ---\n");
         fclose(f);
     }
     LeaveCriticalSection(&g_log_cs);
@@ -117,707 +167,690 @@ static void LogFmt(const char* fmt, ...) {
     LeaveCriticalSection(&g_log_cs);
 }
 
-// ---------------------------------------------------------------------------
-// Глобальное состояние
-// ---------------------------------------------------------------------------
-static HMODULE               g_hModule = nullptr;
-static HANDLE                g_thread  = nullptr;
-static std::atomic<bool>     g_running{ false };
-static std::atomic<bool>     g_wgi_driving{ false };
-static std::atomic<bool>     g_hook_fired{ false };
-static std::atomic<bool>     g_nonzero_logged{ false };
-static std::atomic<uint64_t> g_first_nonzero_ms{ 0 };
-static std::atomic<float>    g_game_low{ 0.0f };
-static std::atomic<float>    g_game_high{ 0.0f };
+static float ReadIniFloat(const char* section, const char* key, float def) {
+    char buf[64]{};
+    DWORD n = GetPrivateProfileStringA(section, key, "", buf, sizeof(buf), g_ini_path.c_str());
+    if (n == 0) return def;
+    char* end = nullptr;
+    float v = std::strtof(buf, &end);
+    return (end != buf && std::isfinite(v)) ? v : def;
+}
+
+static void LoadOrCreateIni() {
+    DWORD attr = GetFileAttributesA(g_ini_path.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        FILE* f = nullptr;
+        if (fopen_s(&f, g_ini_path.c_str(), "w") == 0 && f) {
+            fprintf(f,
+                "; Настройки вибро-курков Xbox (значения применяются при запуске игры)\n"
+                "[General]\n"
+                "gain=1.00\n"
+                "log_telemetry=0\n\n"
+                "[Vehicle]\n"
+                "brake_gain=0.14\n"
+                "wheel_abs_gain=0.36\n"
+                "wheel_drive_gain=0.55\n"
+                "wheel_side_gain=0.35\n"
+                "shift_gain=0.00\n"
+                "damage_gain=0.22\n"
+                "impact_gain=0.60\n"
+                "landing_gain=0.55\n\n"
+                "[Surface]\n"
+                "; Отклик на поверхность (кочки/поребрики и гравий/грунт)\n"
+                "surface_bump_gain=0.28\n"
+                "surface_grain_gain=0.22\n\n"
+                "[Weapons]\n"
+                "; Прицеливание (короткий щелчок на LT, 0 = выкл) и отдача стрельбы (RT)\n"
+                "aim_click_gain=0.15\n"
+                "shot_gain=0.95\n"
+            );
+            fclose(f);
+            LogFmt("Created default config: %s", g_ini_path.c_str());
+        }
+    }
+
+    g_cfg.gain               = std::clamp(ReadIniFloat("General", "gain", g_cfg.gain), 0.0f, 2.0f);
+    g_cfg.log_telemetry      = ReadIniFloat("General", "log_telemetry", 0.0f) >= 0.5f;
+
+    g_cfg.brake_gain         = std::clamp(ReadIniFloat("Vehicle", "brake_gain", g_cfg.brake_gain), 0.0f, 1.0f);
+    g_cfg.wheel_abs_gain     = std::clamp(ReadIniFloat("Vehicle", "wheel_abs_gain", g_cfg.wheel_abs_gain), 0.0f, 1.0f);
+    g_cfg.wheel_drive_gain   = std::clamp(ReadIniFloat("Vehicle", "wheel_drive_gain", g_cfg.wheel_drive_gain), 0.0f, 1.0f);
+    g_cfg.wheel_side_gain    = std::clamp(ReadIniFloat("Vehicle", "wheel_side_gain", g_cfg.wheel_side_gain), 0.0f, 1.0f);
+    g_cfg.shift_gain         = std::clamp(ReadIniFloat("Vehicle", "shift_gain", g_cfg.shift_gain), 0.0f, 1.0f);
+    g_cfg.damage_gain        = std::clamp(ReadIniFloat("Vehicle", "damage_gain", g_cfg.damage_gain), 0.0f, 1.0f);
+    g_cfg.impact_gain        = std::clamp(ReadIniFloat("Vehicle", "impact_gain", g_cfg.impact_gain), 0.0f, 1.0f);
+    g_cfg.landing_gain       = std::clamp(ReadIniFloat("Vehicle", "landing_gain", g_cfg.landing_gain), 0.0f, 1.0f);
+
+    g_cfg.surface_bump_gain  = std::clamp(ReadIniFloat("Surface", "surface_bump_gain", g_cfg.surface_bump_gain), 0.0f, 1.0f);
+    g_cfg.surface_grain_gain = std::clamp(ReadIniFloat("Surface", "surface_grain_gain", g_cfg.surface_grain_gain), 0.0f, 1.0f);
+
+    g_cfg.aim_click_gain     = std::clamp(ReadIniFloat("Weapons", "aim_click_gain", g_cfg.aim_click_gain), 0.0f, 1.0f);
+    g_cfg.shot_gain          = std::clamp(ReadIniFloat("Weapons", "shot_gain", g_cfg.shot_gain), 0.0f, 1.5f);
+}
 
 // ---------------------------------------------------------------------------
-// Диагностика адресов памяти из impulse.rs / wheels.rs / haptics.rs (Read-Only)
+// Адреса билда 1.0.2.1 (из scripthook.rs, impulse.rs, wheels.rs, vehicle.rs)
 // ---------------------------------------------------------------------------
-struct NativeCheck {
+static constexpr uint64_t RVA_SCRIPT_UPDATE      = 0x4f677a0ULL;
+static constexpr uint8_t  UPDATE_ALL_PROLOGUE[12] = {
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec, 0x28
+};
+
+struct NativeDef {
     const char* name;
     uint64_t    rva;
     uint64_t    hash;
 };
 
-static constexpr uint64_t SCRIPT_UPDATE_RVA   = 0x4f677a0ULL;
-static constexpr uint64_t OUTPUT_STEP_RVA     = 0x4e59960ULL;
-static constexpr uint64_t COMP_WIDTH_RVA      = 0x0abbdfe4ULL;
-static constexpr uint64_t COMP_MAP_RVA        = 0x0abbdff0ULL;
-static constexpr uint64_t COMP_POOLS_RVA      = 0x0abbe000ULL;
-static constexpr uint64_t WHEELS_VTABLE_RVA   = 0x6545ed0ULL;
-static constexpr uint64_t HAPTICS_MANAGER_RVA = 0x0a924088ULL;
-static constexpr uint64_t PAD_HAPTICS_ID_RVA  = 0x0aa36944ULL;
+static constexpr NativeDef N_PLAYER_PED_ID             = { "PLAYER_PED_ID",             0x4504480ULL, 0x6471f11ff69d8a77ULL };
+static constexpr NativeDef N_GET_VEHICLE_PED_IS_IN     = { "GET_VEHICLE_PED_IS_IN",     0x4bf5050ULL, 0xe5d157829f6b52feULL };
+static constexpr NativeDef N_GET_ENTITY_SPEED          = { "GET_ENTITY_SPEED",          0x3c0a900ULL, 0x5acc207e04945aefULL };
+static constexpr NativeDef N_GET_ENTITY_SPEED_VECTOR   = { "GET_ENTITY_SPEED_VECTOR",   0x3c0a880ULL, 0x95be623a0d24f67eULL };
+static constexpr NativeDef N_IS_ENTITY_IN_AIR          = { "IS_ENTITY_IN_AIR",          0x3c0ded0ULL, 0xb68dff497791c813ULL };
+static constexpr NativeDef N_GET_VEHICLE_ENGINE_HEALTH = { "GET_VEHICLE_ENGINE_HEALTH", 0x4a865d0ULL, 0xbc4ddf7e6f240053ULL };
 
-static constexpr uint8_t OUTPUT_PROLOGUE[17] = {
-    0x56, 0x57, 0x53, 0x48, 0x81, 0xec, 0xa0, 0x00,
-    0x00, 0x00, 0x48, 0x8b, 0xb1, 0xb0, 0x07, 0x00, 0x00
+static constexpr NativeDef ALL_NATIVES[6] = {
+    N_PLAYER_PED_ID,
+    N_GET_VEHICLE_PED_IS_IN,
+    N_GET_ENTITY_SPEED,
+    N_GET_ENTITY_SPEED_VECTOR,
+    N_IS_ENTITY_IN_AIR,
+    N_GET_VEHICLE_ENGINE_HEALTH,
 };
 
-static constexpr NativeCheck NATIVES[6] = {
-    { "PLAYER_PED_ID",             0x4504480ULL, 0x6471f11ff69d8a77ULL },
-    { "GET_VEHICLE_PED_IS_IN",     0x4bf5050ULL, 0xe5d157829f6b52feULL },
-    { "GET_ENTITY_SPEED",          0x3c0a900ULL, 0x5acc207e04945aefULL },
-    { "GET_ENTITY_SPEED_VECTOR",   0x3c0a880ULL, 0x95be623a0d24f67eULL },
-    { "IS_ENTITY_IN_AIR",          0x3c0ded0ULL, 0xb68dff497791c813ULL },
-    { "GET_VEHICLE_ENGINE_HEALTH", 0x4a865d0ULL, 0xbc4ddf7e6f240053ULL },
-};
+// vehicle.rs
+static constexpr uint64_t RVA_UI_FRONTEND_ACTIVE = 0x09848c01ULL;
+static constexpr uint64_t RVA_USER_PAUSE         = 0x0abbe2e0ULL;
+static constexpr uint64_t RVA_MENU_PAUSE         = 0x0abbe2e1ULL;
+static constexpr uint64_t RVA_SYS_PAUSE          = 0x07446278ULL;
+static constexpr uint64_t RVA_LOCAL_PLAYER       = 0x0ab56e38ULL;
+static constexpr uint64_t RVA_PED_COMP_STRIDE    = 0x0abbeeccULL;
+static constexpr uint64_t RVA_PED_COMP_MAP       = 0x0abbeed8ULL;
+static constexpr uint64_t RVA_PED_COMP_POOLS     = 0x0abbeee8ULL;
+static constexpr uint32_t PED_COMP_VEH_ALT       = 0x46;
+static constexpr uint32_t PED_COMP_VEHICLE       = 0x47;
+static constexpr uint32_t PED_COMP_WEAPON        = 0x4b;
+static constexpr uint64_t PED_WEAPON_HASH_OFF    = 0x1714ULL;
+static constexpr uint32_t WEAPON_UNARMED_HASH    = 0xa2719263U;
+static constexpr uint32_t PED_IN_VEHICLE_BIT     = 0x20U;
+static constexpr uint8_t  ENTITY_TYPE_VEHICLE    = 2;
+static constexpr uint8_t  ENTITY_TYPE_PED        = 3;
+static constexpr uint32_t INVALID_HANDLE_IDX     = 0x0001ffffU;
 
+// wheels.rs
+static constexpr uint64_t RVA_COMP_WIDTH         = 0x0abbdfe4ULL;
+static constexpr uint64_t RVA_COMP_MAP           = 0x0abbdff0ULL;
+static constexpr uint64_t RVA_COMP_POOLS         = 0x0abbe000ULL;
+static constexpr uint32_t COMP_WHEELS            = 50;
+static constexpr uint64_t WHEELS_SIZE            = 0x400ULL;
+static constexpr uint64_t RVA_WHEELS_VTABLE      = 0x6545ed0ULL;
+static constexpr size_t   MOST_WHEELS            = 16;
+
+// ---------------------------------------------------------------------------
+// Безопасное чтение памяти (ReadProcessMemory)
+// ---------------------------------------------------------------------------
 static bool ReadMem(uint64_t addr, void* out, size_t size) {
+    if (addr < 0x10000ULL || (addr >> 47) != 0) return false;
     SIZE_T got = 0;
     return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(addr), out, size, &got) != 0 && got == size;
 }
 
-static bool IsReadableProtect(DWORD p) {
-    if (p & (PAGE_GUARD | PAGE_NOACCESS)) return false;
-    DWORD b = p & 0xFF;
-    return b == PAGE_READONLY || b == PAGE_READWRITE || b == PAGE_WRITECOPY ||
-           b == PAGE_EXECUTE_READ || b == PAGE_EXECUTE_READWRITE || b == PAGE_EXECUTE_WRITECOPY;
+template <typename T>
+static bool ReadVal(uint64_t addr, T& out) {
+    return ReadMem(addr, &out, sizeof(T));
 }
 
-static bool IsExecReadableProtect(DWORD p) {
-    if (p & (PAGE_GUARD | PAGE_NOACCESS)) return false;
-    DWORD b = p & 0xFF;
-    return b == PAGE_EXECUTE_READ || b == PAGE_EXECUTE_READWRITE || b == PAGE_EXECUTE_WRITECOPY;
+static bool PtrOk(uint64_t at)    { return at >= 0x10000ULL && (at >> 47) == 0 && (at & 3ULL) == 0; }
+static bool PtrOkU16(uint64_t at) { return at >= 0x10000ULL && (at >> 47) == 0 && (at & 1ULL) == 0; }
+
+static float ReadF32LE(const uint8_t* b, size_t at) {
+    float v = 0.0f;
+    memcpy(&v, b + at, sizeof(v));
+    return v;
 }
 
-static std::string HexBytes(const uint8_t* data, size_t len) {
-    std::string out;
-    out.reserve(len * 3);
-    char tmp[4];
-    for (size_t i = 0; i < len; ++i) {
-        sprintf_s(tmp, i + 1 < len ? "%02X " : "%02X", data[i]);
-        out += tmp;
-    }
-    return out;
+static uint32_t ReadU32LE(const uint8_t* b, size_t at) {
+    uint32_t v = 0;
+    memcpy(&v, b + at, sizeof(v));
+    return v;
 }
 
-static size_t FindBytes(const uint8_t* hay, size_t hay_len, const uint8_t* needle, size_t needle_len) {
-    if (needle_len == 0 || hay_len < needle_len) return SIZE_MAX;
-    for (size_t i = 0; i <= hay_len - needle_len; ++i) {
-        if (hay[i] == needle[0] && memcmp(hay + i, needle, needle_len) == 0) {
-            return i;
-        }
-    }
-    return SIZE_MAX;
-}
-
-static bool ProbeTitleBase(uint64_t base, const char* label) {
-    LogFmt("=== DIAG Probe base=0x%016llX (%s) ===", static_cast<unsigned long long>(base), label);
-
-    uint8_t hdr[0x400]{};
-    uint32_t img_size = 0;
-    if (ReadMem(base, hdr, sizeof(hdr))) {
-        auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hdr);
-        if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 && static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) <= sizeof(hdr)) {
-            auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(hdr + dos->e_lfanew);
-            if (nt->Signature == IMAGE_NT_SIGNATURE) {
-                img_size = nt->OptionalHeader.SizeOfImage;
-                LogFmt("  PE OK: SizeOfImage=0x%08X (%.1f MB) TimeDateStamp=0x%08X",
-                    img_size, img_size / (1024.0 * 1024.0), nt->FileHeader.TimeDateStamp);
-            } else {
-                LogFmt("  Header: MZ found, no PE signature");
-            }
-        } else {
-            LogFmt("  Header: readable, non-PE (%s)", HexBytes(hdr, 8).c_str());
-        }
-    } else {
-        LogFmt("  Header: NOT readable at base");
-    }
-
-    // 1. Проверка якоря OUTPUT_PROLOGUE (1.0.2.1)
-    uint8_t out_bytes[17]{};
-    bool anchor_match = false;
-    if (ReadMem(base + OUTPUT_STEP_RVA, out_bytes, sizeof(out_bytes))) {
-        anchor_match = (memcmp(out_bytes, OUTPUT_PROLOGUE, sizeof(OUTPUT_PROLOGUE)) == 0);
-        LogFmt("  [haptics] OUTPUT_STEP (+0x%llX): %s | bytes: %s",
-            static_cast<unsigned long long>(OUTPUT_STEP_RVA),
-            anchor_match ? "EXACT 1.0.2.1 MATCH" : "MISMATCH",
-            HexBytes(out_bytes, 16).c_str());
-    } else {
-        LogFmt("  [haptics] OUTPUT_STEP (+0x%llX): UNREADABLE", static_cast<unsigned long long>(OUTPUT_STEP_RVA));
-    }
-
-    // 2. Проверка script update
-    uint8_t su_bytes[16]{};
-    if (ReadMem(base + SCRIPT_UPDATE_RVA, su_bytes, sizeof(su_bytes))) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        DWORD prot = 0;
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(base + SCRIPT_UPDATE_RVA), &mbi, sizeof(mbi)) == sizeof(mbi)) {
-            prot = mbi.Protect;
-        }
-        LogFmt("  [impulse] SCRIPT_UPDATE (+0x%llX): readable prot=0x%X | bytes: %s",
-            static_cast<unsigned long long>(SCRIPT_UPDATE_RVA), prot, HexBytes(su_bytes, 16).c_str());
-    } else {
-        LogFmt("  [impulse] SCRIPT_UPDATE (+0x%llX): UNREADABLE", static_cast<unsigned long long>(SCRIPT_UPDATE_RVA));
-    }
-
-    // 3. Проверка 6 нативов и их хешей из impulse.rs
-    int native_matches = 0;
-    uint8_t fn_buf[512]{};
-    for (const auto& n : NATIVES) {
-        if (ReadMem(base + n.rva, fn_buf, sizeof(fn_buf))) {
-            uint8_t hash_le[8]{};
-            memcpy(hash_le, &n.hash, 8);
-            size_t pos = FindBytes(fn_buf, sizeof(fn_buf), hash_le, 8);
-            if (pos != SIZE_MAX) {
-                native_matches++;
-                LogFmt("  [native] %-26s (+0x%llX): HASH MATCH at +0x%zX | %s",
-                    n.name, static_cast<unsigned long long>(n.rva), pos, HexBytes(fn_buf, 12).c_str());
-            } else {
-                LogFmt("  [native] %-26s (+0x%llX): hash not in first 512B | %s",
-                    n.name, static_cast<unsigned long long>(n.rva), HexBytes(fn_buf, 12).c_str());
-            }
-        } else {
-            LogFmt("  [native] %-26s (+0x%llX): UNREADABLE", n.name, static_cast<unsigned long long>(n.rva));
-        }
-    }
-
-    // 4. Проверка таблицы компонентов колёс и vtable из wheels.rs
-    uint32_t comp_width = 0;
-    uint64_t comp_map = 0, comp_pools = 0;
-    bool ok_w = ReadMem(base + COMP_WIDTH_RVA, &comp_width, sizeof(comp_width));
-    bool ok_m = ReadMem(base + COMP_MAP_RVA, &comp_map, sizeof(comp_map));
-    bool ok_p = ReadMem(base + COMP_POOLS_RVA, &comp_pools, sizeof(comp_pools));
-
-    LogFmt("  [wheels] COMP_WIDTH (+0x%llX): %s (val=%u / 0x%X)",
-        static_cast<unsigned long long>(COMP_WIDTH_RVA), ok_w ? "OK" : "UNREADABLE", comp_width, comp_width);
-    LogFmt("  [wheels] COMP_MAP   (+0x%llX): %s (val=0x%016llX)",
-        static_cast<unsigned long long>(COMP_MAP_RVA), ok_m ? "OK" : "UNREADABLE", static_cast<unsigned long long>(comp_map));
-    LogFmt("  [wheels] COMP_POOLS (+0x%llX): %s (val=0x%016llX)",
-        static_cast<unsigned long long>(COMP_POOLS_RVA), ok_p ? "OK" : "UNREADABLE", static_cast<unsigned long long>(comp_pools));
-
-    if (ok_m && comp_map > 0x10000) {
-        uint8_t map_sample[16]{};
-        bool mr = ReadMem(comp_map, map_sample, sizeof(map_sample));
-        LogFmt("           *COMP_MAP readable=%s | %s", mr ? "YES" : "NO", mr ? HexBytes(map_sample, 16).c_str() : "-");
-    }
-    if (ok_p && comp_pools > 0x10000) {
-        uint8_t pool_sample[16]{};
-        bool pr = ReadMem(comp_pools, pool_sample, sizeof(pool_sample));
-        LogFmt("           *COMP_POOLS readable=%s | %s", pr ? "YES" : "NO", pr ? HexBytes(pool_sample, 16).c_str() : "-");
-    }
-
-    uint64_t vt[3]{};
-    if (ReadMem(base + WHEELS_VTABLE_RVA, vt, sizeof(vt))) {
-        uint64_t end_est = base + (img_size ? static_cast<uint64_t>(img_size) : 0x10000000ULL);
-        bool in_img = (vt[0] >= base && vt[0] < end_est) && (vt[1] >= base && vt[1] < end_est);
-        LogFmt("  [wheels] WHEELS_VTABLE (+0x%llX): %s | [0]=0x%016llX [1]=0x%016llX [2]=0x%016llX",
-            static_cast<unsigned long long>(WHEELS_VTABLE_RVA),
-            in_img ? "LOOKS VALID (ptrs inside image)" : "ptrs outside image",
-            static_cast<unsigned long long>(vt[0]),
-            static_cast<unsigned long long>(vt[1]),
-            static_cast<unsigned long long>(vt[2]));
-    } else {
-        LogFmt("  [wheels] WHEELS_VTABLE (+0x%llX): UNREADABLE", static_cast<unsigned long long>(WHEELS_VTABLE_RVA));
-    }
-
-    // 5. Доп. проверка .data-секции через haptics.rs
-    uint64_t h_mgr = 0;
-    uint16_t h_id = 0xFFFF;
-    bool ok_hm = ReadMem(base + HAPTICS_MANAGER_RVA, &h_mgr, sizeof(h_mgr));
-    bool ok_hi = ReadMem(base + PAD_HAPTICS_ID_RVA, &h_id, sizeof(h_id));
-    LogFmt("  [data]   AUDIO_MGR (+0x%llX): %s (0x%016llX) | PAD_HAPTICS_ID (+0x%llX): %s (%u)",
-        static_cast<unsigned long long>(HAPTICS_MANAGER_RVA), ok_hm ? "OK" : "UNREADABLE", static_cast<unsigned long long>(h_mgr),
-        static_cast<unsigned long long>(PAD_HAPTICS_ID_RVA), ok_hi ? "OK" : "UNREADABLE", static_cast<unsigned>(h_id));
-
-    LogFmt("  Summary: anchor=%s, native_hash_matches=%d/6", anchor_match ? "YES" : "NO", native_matches);
-    return anchor_match || native_matches >= 3;
-}
-
-static void RunMemoryDiagnostic(const char* pass_name) {
-    LogFmt("==================================================");
-    LogFmt("MEMORY DIAGNOSTIC START (%s)", pass_name);
-
-    std::vector<std::pair<uint64_t, std::string>> candidates;
-    auto add_candidate = [&](uint64_t b, const std::string& label) {
-        for (const auto& c : candidates) {
-            if (c.first == b) return;
-        }
-        candidates.emplace_back(b, label);
-    };
-
-    // 1. Главный EXE и стандартный адрес 0x140000000
-    uint64_t main_base = reinterpret_cast<uint64_t>(GetModuleHandle(nullptr));
-    add_candidate(main_base, "main_exe");
-    add_candidate(0x140000000ULL, "fixed_0x140000000");
-
-    // 2. Поиск всех крупных PE-образов (>= 80 МБ) и крупных исполняемых регионов
-    struct ExecRegion {
-        uint64_t base;
-        uint64_t size;
-        uint64_t alloc_base;
-    };
-    std::vector<ExecRegion> exec_regions;
-
-    uint64_t addr = 0;
-    MEMORY_BASIC_INFORMATION mbi{};
-    while (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == sizeof(mbi)) {
-        uint64_t rbase = reinterpret_cast<uint64_t>(mbi.BaseAddress);
-        uint64_t rsize = static_cast<uint64_t>(mbi.RegionSize);
-        if (rsize == 0) break;
-
-        if (mbi.State == MEM_COMMIT && mbi.AllocationBase != reinterpret_cast<PVOID>(g_hModule)) {
-            if (mbi.BaseAddress == mbi.AllocationBase && IsReadableProtect(mbi.Protect)) {
-                uint8_t hdr[0x400]{};
-                if (ReadMem(rbase, hdr, sizeof(hdr))) {
-                    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(hdr);
-                    if (dos->e_magic == IMAGE_DOS_SIGNATURE && dos->e_lfanew > 0 &&
-                        static_cast<size_t>(dos->e_lfanew) + sizeof(IMAGE_NT_HEADERS64) <= sizeof(hdr)) {
-                        auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(hdr + dos->e_lfanew);
-                        if (nt->Signature == IMAGE_NT_SIGNATURE && nt->OptionalHeader.SizeOfImage >= 0x05000000U) {
-                            char modName[MAX_PATH]{};
-                            std::string tag = "mapped_large_PE";
-                            if (GetModuleFileNameA(reinterpret_cast<HMODULE>(rbase), modName, MAX_PATH) > 0) {
-                                tag = modName;
-                            }
-                            LogFmt("Found large PE image: base=0x%016llX SizeOfImage=0x%08X (%s)",
-                                static_cast<unsigned long long>(rbase), nt->OptionalHeader.SizeOfImage, tag.c_str());
-                            add_candidate(rbase, tag);
-                        }
-                    }
-                }
-            }
-            if (IsExecReadableProtect(mbi.Protect) && rsize >= 0x00800000ULL && rsize <= 0x20000000ULL) {
-                exec_regions.push_back({ rbase, rsize, reinterpret_cast<uint64_t>(mbi.AllocationBase) });
-            }
-        }
-
-        if (rbase > UINT64_MAX - rsize) break;
-        addr = rbase + rsize;
-        if (addr >= 0x00007FFFFFFFFFFFULL) break;
-    }
-
-    LogFmt("Large executable regions (>=8MB) found: %zu", exec_regions.size());
-    for (const auto& er : exec_regions) {
-        LogFmt("  ExecRegion: base=0x%016llX size=0x%08llX (%.1f MB) alloc_base=0x%016llX",
-            static_cast<unsigned long long>(er.base),
-            static_cast<unsigned long long>(er.size),
-            er.size / (1024.0 * 1024.0),
-            static_cast<unsigned long long>(er.alloc_base));
-        add_candidate(er.alloc_base, "exec_alloc_base");
-    }
-
-    bool matched_any = false;
-    for (const auto& c : candidates) {
-        if (ProbeTitleBase(c.first, c.second.c_str())) {
-            matched_any = true;
-        }
-    }
-
-    // 3. Если прямые кандидаты не совпали — ищем сигнатуры OUTPUT_PROLOGUE и PLAYER_PED_ID по крупным exec-регионам
-    if (!matched_any && !exec_regions.empty()) {
-        LogFmt("No direct base match; scanning %zu large exec regions for 1.0.2.1 signatures...", exec_regions.size());
-        constexpr size_t CHUNK = 1024 * 1024;
-        std::vector<uint8_t> buf(CHUNK + 64);
-
-        uint8_t pped_hash[8]{};
-        uint64_t h_val = NATIVES[0].hash;
-        memcpy(pped_hash, &h_val, 8);
-
-        bool found_prologue = false;
-        bool found_pped = false;
-
-        for (const auto& er : exec_regions) {
-            for (uint64_t off = 0; off < er.size; off += CHUNK) {
-                size_t to_read = static_cast<size_t>(std::min<uint64_t>(CHUNK + 64, er.size - off));
-                if (!ReadMem(er.base + off, buf.data(), to_read)) continue;
-
-                if (!found_prologue) {
-                    size_t pos = FindBytes(buf.data(), to_read, OUTPUT_PROLOGUE, sizeof(OUTPUT_PROLOGUE));
-                    if (pos != SIZE_MAX) {
-                        uint64_t hit = er.base + off + pos;
-                        uint64_t implied = hit - OUTPUT_STEP_RVA;
-                        LogFmt("SCAN HIT: OUTPUT_PROLOGUE at 0x%016llX -> implied base=0x%016llX",
-                            static_cast<unsigned long long>(hit), static_cast<unsigned long long>(implied));
-                        found_prologue = true;
-                        ProbeTitleBase(implied, "implied_from_prologue");
-                    }
-                }
-                if (!found_pped) {
-                    size_t pos = FindBytes(buf.data(), to_read, pped_hash, 8);
-                    if (pos != SIZE_MAX) {
-                        uint64_t hit = er.base + off + pos;
-                        LogFmt("SCAN HIT: PLAYER_PED_ID hash at 0x%016llX (alloc_base=0x%016llX, rva_from_alloc=0x%llX)",
-                            static_cast<unsigned long long>(hit),
-                            static_cast<unsigned long long>(er.alloc_base),
-                            static_cast<unsigned long long>(hit - er.alloc_base));
-                        found_pped = true;
-                    }
-                }
-                if (found_prologue && found_pped) break;
-            }
-            if (found_prologue && found_pped) break;
-        }
-        if (!found_prologue && !found_pped) {
-            LogFmt("SCAN RESULT: neither OUTPUT_PROLOGUE nor PLAYER_PED_ID hash found in large exec regions.");
-        }
-    }
-
-    LogFmt("MEMORY DIAGNOSTIC END (%s)", pass_name);
-    LogFmt("==================================================");
+static uint64_t ReadU64LE(const uint8_t* b, size_t at) {
+    uint64_t v = 0;
+    memcpy(&v, b + at, sizeof(v));
+    return v;
 }
 
 // ---------------------------------------------------------------------------
-// MinHook-трамплины для XInputSetState
+// Проверка нативов по stub_hash (из scripthook.rs)
 // ---------------------------------------------------------------------------
-using XInputSetState_t = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
+static bool StubHash(uint64_t base, uint64_t img_size, uint64_t at, uint64_t& out_hash) {
+    if (at < base || at + 64 > base + img_size) return false;
+    uint8_t code[64]{};
+    if (!ReadMem(at, code, sizeof(code))) return false;
 
-static constexpr int     MAX_HOOKS = 4;
-static void*             g_hooked_targets[MAX_HOOKS]{};
-static XInputSetState_t  g_orig_funcs[MAX_HOOKS]{};
-static int               g_hook_count = 0;
-
-static DWORD HandleXInputSetState(int idx, DWORD dwUserIndex, XINPUT_VIBRATION* pVibration) {
-    if (dwUserIndex == 0 && pVibration) {
-        float low  = std::clamp(static_cast<float>(pVibration->wLeftMotorSpeed) / 65535.0f, 0.0f, 1.0f);
-        float high = std::clamp(static_cast<float>(pVibration->wRightMotorSpeed) / 65535.0f, 0.0f, 1.0f);
-
-        g_game_low.store(low, std::memory_order_relaxed);
-        g_game_high.store(high, std::memory_order_relaxed);
-
-        if (!g_hook_fired.exchange(true, std::memory_order_acq_rel)) {
-            LogFmt("SUCCESS: XInputSetState[%d] called! low=%.3f high=%.3f", idx, low, high);
-        }
-        if ((low > 0.01f || high > 0.01f) && !g_nonzero_logged.exchange(true, std::memory_order_relaxed)) {
-            g_first_nonzero_ms.store(now_ms(), std::memory_order_relaxed);
-            LogFmt("SUCCESS: Non-zero rumble captured! low=%.3f high=%.3f", low, high);
-        }
-
-        if (g_wgi_driving.load(std::memory_order_acquire)) {
-            return ERROR_SUCCESS;
+    size_t guard = SIZE_MAX;
+    for (size_t i = 0; i + 10 <= sizeof(code); ++i) {
+        if (code[i] == 0x83 && code[i + 1] == 0x79 && code[i + 2] == 0x10 && code[i + 3] == 0x00) {
+            guard = i;
+            break;
         }
     }
+    if (guard == SIZE_MAX) return false;
 
-    auto orig = g_orig_funcs[idx];
-    return orig ? orig(dwUserIndex, pVibration) : ERROR_DEVICE_NOT_CONNECTED;
-}
+    uint64_t target = 0;
+    size_t limit = std::min(guard + 16, sizeof(code) - 1);
+    for (size_t j = guard + 4; j < limit; ++j) {
+        if (code[j] == 0x78) {
+            int8_t rel8 = static_cast<int8_t>(code[j + 1]);
+            target = static_cast<uint64_t>(static_cast<int64_t>(at + j + 2) + rel8);
+            break;
+        }
+        if (j + 6 <= sizeof(code) && code[j] == 0x0f && code[j + 1] == 0x88) {
+            int32_t rel32 = 0;
+            memcpy(&rel32, code + j + 2, 4);
+            target = static_cast<uint64_t>(static_cast<int64_t>(at + j + 6) + rel32);
+            break;
+        }
+    }
+    if (target < base || target + 26 > base + img_size) return false;
 
-static DWORD WINAPI Hooked_XInput_0(DWORD u, XINPUT_VIBRATION* v) { return HandleXInputSetState(0, u, v); }
-static DWORD WINAPI Hooked_XInput_1(DWORD u, XINPUT_VIBRATION* v) { return HandleXInputSetState(1, u, v); }
-static DWORD WINAPI Hooked_XInput_2(DWORD u, XINPUT_VIBRATION* v) { return HandleXInputSetState(2, u, v); }
-static DWORD WINAPI Hooked_XInput_3(DWORD u, XINPUT_VIBRATION* v) { return HandleXInputSetState(3, u, v); }
+    uint8_t branch[26]{};
+    if (!ReadMem(target, branch, sizeof(branch))) return false;
 
-static void* const g_detours[MAX_HOOKS] = {
-    reinterpret_cast<void*>(Hooked_XInput_0),
-    reinterpret_cast<void*>(Hooked_XInput_1),
-    reinterpret_cast<void*>(Hooked_XInput_2),
-    reinterpret_cast<void*>(Hooked_XInput_3),
-};
-
-static bool AlreadyHooked(void* fn) {
-    for (int i = 0; i < g_hook_count; ++i) {
-        if (g_hooked_targets[i] == fn) return true;
+    for (size_t j = 0; j < 16; ++j) {
+        if (branch[j] == 0x48 && branch[j + 1] >= 0xb8 && branch[j + 1] <= 0xbf) {
+            uint64_t h = ReadU64LE(branch, j + 2);
+            if (h != 0) {
+                out_hash = h;
+                return true;
+            }
+        }
     }
     return false;
 }
 
-static void HookAllXInputDlls() {
-    const char* dlls[] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll", "XInputUap.dll" };
-    for (const char* name : dlls) {
-        if (g_hook_count >= MAX_HOOKS) break;
-        HMODULE mod = GetModuleHandleA(name);
-        if (!mod) continue;
+// ---------------------------------------------------------------------------
+// Вызов игровых нативов (из scripthook.rs)
+// ---------------------------------------------------------------------------
+struct alignas(16) NativeContext {
+    uint64_t* args_at;
+    uint64_t* ret_at;
+    int32_t   count;
+    uint32_t  reserved;
+    uint64_t  _pad;
+    uint64_t  args[32];
+    uint64_t  ret[4];
+};
 
-        void* fn = reinterpret_cast<void*>(GetProcAddress(mod, "XInputSetState"));
-        if (!fn || AlreadyHooked(fn)) continue;
+static_assert(offsetof(NativeContext, count) == 0x10, "NativeContext::count offset");
+static_assert(offsetof(NativeContext, args)  == 0x20, "NativeContext::args offset");
+static_assert(offsetof(NativeContext, ret)   == 0x120, "NativeContext::ret offset");
 
-        int slot = g_hook_count;
-        MH_STATUS st = MH_CreateHook(fn, g_detours[slot], reinterpret_cast<void**>(&g_orig_funcs[slot]));
-        if (st == MH_OK) {
-            st = MH_EnableHook(fn);
-            if (st == MH_OK) {
-                g_hooked_targets[slot] = fn;
-                g_hook_count++;
-                LogFmt("Hooked XInputSetState in %s (slot %d)", name, slot);
-            }
-        }
-    }
+struct NativeRet {
+    uint64_t v[4];
+};
+
+static float F32Low(uint64_t word) {
+    uint32_t bits = static_cast<uint32_t>(word & 0xFFFFFFFFULL);
+    float f = 0.0f;
+    memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+static NativeRet CallNative(uint64_t base, uint64_t rva, const uint64_t* args, int count) {
+    NativeContext c{};
+    int n = std::min(count, 32);
+    c.count = n;
+    for (int i = 0; i < n; ++i) c.args[i] = args[i];
+    c.args_at = c.args;
+    c.ret_at  = c.ret;
+    using Handler_t = void(__fastcall*)(NativeContext*);
+    auto fn = reinterpret_cast<Handler_t>(base + rva);
+    fn(&c);
+    NativeRet out{};
+    for (int i = 0; i < 4; ++i) out.v[i] = c.ret[i];
+    return out;
 }
 
 // ---------------------------------------------------------------------------
-// Основной цикл (~83 Гц, шаг 12 мс)
+// Чтение состояния игрока, оружия и колёс (из vehicle.rs + wheels.rs)
 // ---------------------------------------------------------------------------
-static void ImpulseLoop() {
-    ResetLogFile();
-
-    bool com_ok = false;
-    try {
-        init_apartment(apartment_type::multi_threaded);
-        com_ok = true;
-    } catch (...) {}
-
-    MH_STATUS mh = MH_Initialize();
-    LogFmt("MH_Initialize status=%d", static_cast<int>(mh));
-    HookAllXInputDlls();
-
-    Config cfg{};
-    Gamepad pad{ nullptr };
-
-    float prev_low      = 0.0f;
-    float prev_high     = 0.0f;
-    float abs_phase     = 0.0f;
-    float shot_phase    = 0.0f;
-    float virtual_speed = 0.0f;
-
-    bool     prev_rt_held   = false;
-    uint64_t rt_press_ms    = 0;
-    uint64_t rumble_hold_ms = 0;
-
-    bool diag_pass1_done = false;
-    bool diag_pass2_done = false;
-
-    Pulse shot_pulse{};
-    Pulse impact_pulse{};
-
-    uint64_t prev_ms = now_ms();
-    uint64_t last_pad_check = 0;
-    uint64_t last_hook_scan = 0;
-    bool logged_pad_state = false;
-
-    while (g_running.load(std::memory_order_acquire)) {
-        uint64_t now = now_ms();
-        float dt = static_cast<float>(now - prev_ms) / 1000.0f;
-        if (dt <= 0.0001f || dt > 0.15f) dt = 0.012f;
-        prev_ms = now;
-
-        if (!g_hook_fired.load(std::memory_order_relaxed) && (now - last_hook_scan >= 1000)) {
-            last_hook_scan = now;
-            HookAllXInputDlls();
-        }
-
-        // Проход 1: сразу после старта игры (как сработал XInput или прошло 15 с)
-        if (!diag_pass1_done && (g_hook_fired.load(std::memory_order_relaxed) || now >= 15000)) {
-            diag_pass1_done = true;
-            RunMemoryDiagnostic("PASS 1 - startup");
-        }
-
-        // Проход 2: через 5 с после первой реальной вибрации (игрок уже в мире / машине)
-        uint64_t first_nz = g_first_nonzero_ms.load(std::memory_order_relaxed);
-        if (!diag_pass2_done && first_nz > 0 && now >= first_nz + 5000) {
-            diag_pass2_done = true;
-            RunMemoryDiagnostic("PASS 2 - in-game");
-        }
-
-        if (now - last_pad_check >= 2000 || !logged_pad_state) {
-            last_pad_check = now;
-            try {
-                auto pads = Gamepad::Gamepads();
-                uint32_t count = pads.Size();
-                if (count == 1) {
-                    pad = pads.GetAt(0);
-                    if (!g_wgi_driving.exchange(true, std::memory_order_acq_rel) || !logged_pad_state) {
-                        LogFmt("WGI gamepad active (count=1)");
-                    }
-                } else {
-                    pad = nullptr;
-                    if (g_wgi_driving.exchange(false, std::memory_order_acq_rel) || !logged_pad_state) {
-                        LogFmt("WGI waiting for 1 gamepad (current count=%u)", count);
-                    }
-                }
-                logged_pad_state = true;
-            } catch (...) {
-                pad = nullptr;
-                g_wgi_driving.store(false, std::memory_order_release);
-            }
-        }
-
-        if (pad && g_hook_fired.load(std::memory_order_acquire)) {
-            try {
-                auto reading = pad.GetCurrentReading();
-
-                float game_low     = g_game_low.load(std::memory_order_relaxed);
-                float game_high    = g_game_high.load(std::memory_order_relaxed);
-                float total_rumble = std::max(game_low, game_high);
-
-                float lt_in = static_cast<float>(reading.LeftTrigger);
-                float rt_in = static_cast<float>(reading.RightTrigger);
-
-                bool lt_held = lt_in > 0.18f;
-                bool rt_held = rt_in > 0.20f;
-
-                if (rt_held && !prev_rt_held) {
-                    rt_press_ms = now;
-                    rumble_hold_ms = 0;
-                }
-                prev_rt_held = rt_held;
-                uint64_t rt_held_ms = rt_held ? (now - rt_press_ms) : 0;
-
-                float delta_high = std::max(0.0f, game_high - prev_high);
-                float delta_low  = std::max(0.0f, game_low - prev_low);
-
-                uint32_t btns = static_cast<uint32_t>(reading.Buttons);
-                uint32_t reset_mask = static_cast<uint32_t>(GamepadButtons::Menu) |
-                                      static_cast<uint32_t>(GamepadButtons::Y);
-                if ((btns & reset_mask) != 0) {
-                    virtual_speed = 0.0f;
-                }
-
-                if (rt_in > 0.30f && lt_in < 0.15f) {
-                    if (total_rumble < 0.35f) {
-                        virtual_speed = std::min(1.0f, virtual_speed + dt * (0.45f * rt_in));
-                    } else {
-                        virtual_speed = std::max(0.0f, virtual_speed - dt * 0.50f);
-                    }
-                } else if (lt_in > 0.18f && rt_in < 0.15f) {
-                    virtual_speed = std::max(0.0f, virtual_speed - dt * (0.35f + 0.55f * lt_in));
-                } else if (lt_in > 0.18f && rt_in > 0.18f) {
-                    virtual_speed = std::max(0.0f, virtual_speed - dt * 1.50f);
-                } else {
-                    virtual_speed = std::max(0.0f, virtual_speed - dt * 0.22f);
-                }
-
-                float out_lt = 0.0f;
-                float out_rt = 0.0f;
-
-                // 1. Правый курок
-                if (lt_held && rt_held) {
-                    if (total_rumble > 0.04f) {
-                        if (delta_high > 0.05f || delta_low > 0.08f) {
-                            float power = std::clamp(total_rumble * cfg.shot_gain, 0.25f, 1.0f);
-                            shot_pulse = Pulse::start_pulse(now, 75, power);
-                        }
-                        shot_phase += TAU * cfg.shot_freq_hz * dt;
-                        if (shot_phase > TAU) shot_phase -= TAU;
-                        float mod = 0.65f + 0.35f * std::sin(shot_phase);
-                        float sustained = std::clamp((game_high * 0.65f + game_low * 0.25f) * mod, 0.0f, 0.78f);
-                        out_rt = std::max(out_rt, sustained);
-                    }
-                } else if (rt_held) {
-                    if (total_rumble > 0.08f) {
-                        rumble_hold_ms += static_cast<uint64_t>(dt * 1000.0f);
-                    } else {
-                        rumble_hold_ms = 0;
-                    }
-
-                    bool fresh_press        = (rt_held_ms < 380);
-                    bool strong_event       = (total_rumble >= cfg.shift_filter_threshold) || (delta_high >= 0.22f);
-                    bool sustained_traction = (rumble_hold_ms >= cfg.shift_filter_ms) && (total_rumble >= 0.14f);
-
-                    if (fresh_press && total_rumble > 0.06f) {
-                        if (delta_high > 0.07f || delta_low > 0.10f) {
-                            float power = std::clamp(total_rumble * cfg.shot_gain, 0.25f, 1.0f);
-                            shot_pulse = Pulse::start_pulse(now, 75, power);
-                        }
-                        out_rt = std::max(out_rt, std::clamp(total_rumble * 0.55f, 0.0f, 0.70f));
-                    } else if (strong_event) {
-                        if (delta_high > 0.15f || delta_low > 0.18f) {
-                            float power = std::clamp(total_rumble * cfg.shot_gain, 0.28f, 1.0f);
-                            shot_pulse = Pulse::start_pulse(now, 75, power);
-                        }
-                        shot_phase += TAU * cfg.shot_freq_hz * dt;
-                        if (shot_phase > TAU) shot_phase -= TAU;
-                        float mod = 0.65f + 0.35f * std::sin(shot_phase);
-                        out_rt = std::max(out_rt, std::clamp((game_high * 0.60f + game_low * 0.25f) * mod, 0.0f, 0.75f));
-                    } else if (sustained_traction) {
-                        out_rt = std::max(out_rt, std::clamp(total_rumble * 0.42f, 0.0f, 0.45f));
-                    }
-                } else {
-                    rumble_hold_ms = 0;
-                }
-
-                // 2. Аварии / взрывы
-                if (!(lt_held && rt_held) && (delta_low > 0.32f || delta_high > 0.38f)) {
-                    float power = std::clamp(total_rumble * cfg.impact_gain, 0.28f, 0.90f);
-                    impact_pulse = Pulse::start_pulse(now, 180, power);
-                    virtual_speed *= 0.35f;
-                }
-
-                // 3. Левый курок
-                float abs_strength = 0.0f;
-
-                if (lt_held && !rt_held) {
-                    if (lt_in > cfg.abs_min_brake && total_rumble > 0.08f) {
-                        float scale = std::clamp(total_rumble * 2.2f, 0.45f, 1.0f);
-                        abs_strength = std::max(abs_strength, cfg.abs_gain * lt_in * scale);
-                    } else if (total_rumble > 0.05f) {
-                        float scale = std::clamp(total_rumble * 2.0f, 0.50f, 1.0f);
-                        out_lt = std::max(out_lt, cfg.brake_gain * lt_in * scale);
-                    }
-
-                    if (virtual_speed > 0.12f) {
-                        if (lt_in > cfg.abs_min_brake && virtual_speed > 0.30f) {
-                            abs_strength = std::max(abs_strength, 0.24f * lt_in * virtual_speed);
-                        } else {
-                            float speed_scale = std::clamp(virtual_speed * 1.4f, 0.0f, 1.0f);
-                            out_lt = std::max(out_lt, cfg.brake_gain * lt_in * speed_scale);
-                        }
-                    }
-                } else if (lt_held && rt_held && total_rumble > 0.06f) {
-                    float scale = std::clamp(total_rumble * 1.5f, 0.30f, 1.0f);
-                    out_lt = std::max(out_lt, cfg.brake_gain * 0.8f * lt_in * scale);
-                }
-
-                if (abs_strength > 0.0f) {
-                    abs_phase += TAU * cfg.abs_freq_hz * dt;
-                    if (abs_phase > TAU) abs_phase -= TAU;
-                    out_lt = std::max(out_lt, abs_strength * (0.5f + 0.5f * std::sin(abs_phase)));
-                }
-
-                out_lt = std::max({ out_lt, impact_pulse.at(now) });
-                out_rt = std::max({ out_rt, shot_pulse.at(now), impact_pulse.at(now) });
-
-                GamepadVibration vib{};
-                vib.LeftMotor    = game_low;
-                vib.RightMotor   = game_high;
-                vib.LeftTrigger  = shape(out_lt, cfg);
-                vib.RightTrigger = shape(out_rt, cfg);
-                pad.Vibration(vib);
-
-                prev_low  = game_low;
-                prev_high = game_high;
-            } catch (...) {
-                pad = nullptr;
-                g_wgi_driving.store(false, std::memory_order_release);
-            }
-        }
-
-        Sleep(12);
-    }
-
-    if (pad && g_hook_fired.load(std::memory_order_relaxed)) {
-        try {
-            GamepadVibration zero{};
-            pad.Vibration(zero);
-        } catch (...) {}
-    }
-
-    MH_DisableHook(MH_ALL_HOOKS);
-    MH_Uninitialize();
-    if (com_ok) {
-        uninit_apartment();
-    }
+static bool InPlay(uint64_t base) {
+    uint8_t ui = 1, up = 1, mp = 1, sp = 1;
+    uint64_t lp = 0;
+    if (!ReadVal(base + RVA_UI_FRONTEND_ACTIVE, ui) || ui != 0) return false;
+    if (!ReadVal(base + RVA_USER_PAUSE, up) || up != 0) return false;
+    if (!ReadVal(base + RVA_MENU_PAUSE, mp) || mp != 0) return false;
+    if (!ReadVal(base + RVA_SYS_PAUSE, sp) || sp != 0) return false;
+    if (!ReadVal(base + RVA_LOCAL_PLAYER, lp) || !PtrOk(lp)) return false;
+    return true;
 }
 
-static DWORD WINAPI WorkerThread(LPVOID) {
-    ImpulseLoop();
-    return 0;
+static bool EcsSlotPtrWithSize(uint32_t ent_idx, uint32_t stride, uint64_t map, uint64_t pools,
+                               uint32_t comp_id, uint64_t& out_ptr, uint64_t& out_size) {
+    if (ent_idx == INVALID_HANDLE_IDX || stride < 1 || stride > 512 || comp_id >= stride ||
+        !PtrOkU16(map) || !PtrOk(pools)) {
+        return false;
+    }
+    uint16_t slot = 0xffff;
+    uint64_t slot_addr = map + (static_cast<uint64_t>(ent_idx) * stride + comp_id) * 2ULL;
+    if (!ReadVal(slot_addr, slot) || slot == 0xffff) return false;
+
+    uint64_t entry[2]{};
+    if (!ReadMem(pools + static_cast<uint64_t>(comp_id) * 16ULL, entry, sizeof(entry))) return false;
+    uint64_t pool_base = entry[0];
+    uint64_t elem_size = entry[1];
+    if (!PtrOk(pool_base) || elem_size < 1 || elem_size > 0x40000ULL) return false;
+
+    uint64_t comp = pool_base + static_cast<uint64_t>(slot) * elem_size;
+    if (!PtrOk(comp)) return false;
+    out_ptr = comp;
+    out_size = elem_size;
+    return true;
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
-    switch (reason) {
-    case DLL_PROCESS_ATTACH:
-        g_hModule = hModule;
-        DisableThreadLibraryCalls(hModule);
-        InitializeCriticalSection(&g_log_cs);
-        g_log_cs_init = true;
-        InitLogPath(hModule);
-        g_running.store(true, std::memory_order_release);
-        g_thread = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
-        break;
-    case DLL_PROCESS_DETACH:
-        g_running.store(false, std::memory_order_release);
-        if (lpReserved == nullptr) {
-            if (g_thread) {
-                WaitForSingleObject(g_thread, 500);
-                CloseHandle(g_thread);
-                g_thread = nullptr;
-            }
-            if (g_log_cs_init) {
-                DeleteCriticalSection(&g_log_cs);
-                g_log_cs_init = false;
+static bool PedCompWithSize(uint64_t base, uint32_t ped_handle, uint32_t comp_id,
+                            uint64_t& out_ptr, uint64_t& out_size) {
+    if ((ped_handle & 0x003e0000U) != 0x00060000U) return false;
+    uint32_t stride = 0;
+    uint64_t map = 0, pools = 0;
+    if (!ReadVal(base + RVA_PED_COMP_STRIDE, stride)) return false;
+    if (!ReadVal(base + RVA_PED_COMP_MAP, map)) return false;
+    if (!ReadVal(base + RVA_PED_COMP_POOLS, pools)) return false;
+    return EcsSlotPtrWithSize(ped_handle & INVALID_HANDLE_IDX, stride, map, pools, comp_id, out_ptr, out_size);
+}
+
+static bool IsPlayerArmed(uint64_t base) {
+    uint64_t player = 0;
+    if (!ReadVal(base + RVA_LOCAL_PLAYER, player) || !PtrOk(player)) return false;
+    uint8_t etype = 0;
+    if (!ReadVal(player + 0x30ULL, etype) || etype != ENTITY_TYPE_PED) return false;
+    uint32_t ped_handle = 0;
+    if (!ReadVal(player + 0x9cULL, ped_handle)) return false;
+
+    uint64_t comp = 0, elem_size = 0;
+    if (!PedCompWithSize(base, ped_handle, PED_COMP_WEAPON, comp, elem_size)) return false;
+    if (elem_size < PED_WEAPON_HASH_OFF + 4) return false;
+
+    uint32_t weapon_hash = WEAPON_UNARMED_HASH;
+    if (!ReadVal(comp + PED_WEAPON_HASH_OFF, weapon_hash)) return false;
+    return weapon_hash != 0 && weapon_hash != WEAPON_UNARMED_HASH;
+}
+
+static bool PlayersVehicle(uint64_t base, uint64_t& out_entity, uint32_t& out_handle) {
+    uint64_t player = 0;
+    if (!ReadVal(base + RVA_LOCAL_PLAYER, player) || !PtrOk(player)) return false;
+    uint8_t etype = 0;
+    if (!ReadVal(player + 0x30ULL, etype) || etype != ENTITY_TYPE_PED) return false;
+    uint32_t ped_handle = 0;
+    if (!ReadVal(player + 0x9cULL, ped_handle)) return false;
+
+    uint64_t veh = 0;
+    uint64_t comp = 0, sz = 0;
+    if (PedCompWithSize(base, ped_handle, PED_COMP_VEHICLE, comp, sz)) {
+        uint32_t flags = 0;
+        uint64_t vptr = 0;
+        if (ReadVal(comp + 0x10ULL, flags) && (flags & PED_IN_VEHICLE_BIT) != 0 &&
+            ReadVal(comp + 0x898ULL, vptr) && PtrOk(vptr)) {
+            uint8_t vtype = 0;
+            if (ReadVal(vptr + 0x30ULL, vtype) && vtype == ENTITY_TYPE_VEHICLE) {
+                veh = vptr;
             }
         }
-        break;
     }
-    return TRUE;
+    if (veh == 0 && PedCompWithSize(base, ped_handle, PED_COMP_VEH_ALT, comp, sz)) {
+        uint8_t b = 0;
+        uint64_t vptr = 0;
+        if (ReadVal(comp + 0xdb2ULL, b) && (b & 1) != 0 &&
+            ReadVal(comp + 0xda0ULL, vptr) && PtrOk(vptr)) {
+            uint8_t vtype = 0;
+            if (ReadVal(vptr + 0x30ULL, vtype) && vtype == ENTITY_TYPE_VEHICLE) {
+                veh = vptr;
+            }
+        }
+    }
+    if (veh == 0) return false;
+
+    veh &= ~0x0fULL;
+    uint32_t vhandle = 0;
+    if (!ReadVal(veh + 0x9cULL, vhandle)) return false;
+    out_entity = veh;
+    out_handle = vhandle;
+    return true;
 }
+
+// ---------------------------------------------------------------------------
+// Физика колёс (точный порт wheels.rs)
+// ---------------------------------------------------------------------------
+struct WheelData {
+    uint64_t address = 0;
+    bool     driven = false;
+    bool     touches = false;
+    float    rolling = 0.0f;
+    float    road = 0.0f;
+    float    slip = 0.0f;
+    float    side = 0.0f;
+    bool     consistent = false;
+};
+
+enum class WheelEvent : uint8_t { None, Spin, Brake, Lock };
+
+struct WheelSlip {
+    bool  valid = false;
+    float drive = 0.0f;
+    float brake = 0.0f;
+    float side  = 0.0f;
+};
+
+struct WheelSeen {
+    uint64_t   address = 0;
+    uint64_t   last_ms = 0;
+    WheelEvent kind = WheelEvent::None;
+    uint64_t   since_ms = 0;
+    uint32_t   times = 0;
+    WheelEvent found = WheelEvent::None;
+};
+
+static bool DecodeWheel(uint64_t address, float omega, const uint8_t slip_buf[0x40],
+                        uint32_t flags, float radius, uint32_t contacts, WheelData& out) {
+    float side   = ReadF32LE(slip_buf, 0x00);
+    float along  = ReadF32LE(slip_buf, 0x04);
+    float across = ReadF32LE(slip_buf, 0x30);
+    float road   = ReadF32LE(slip_buf, 0x34);
+
+    if (!std::isfinite(omega) || !std::isfinite(radius) || !std::isfinite(side) ||
+        !std::isfinite(along) || !std::isfinite(across) || !std::isfinite(road) ||
+        radius < 0.1f || radius > 3.0f || std::fabs(omega) > 1000.0f ||
+        std::fabs(along) > 10.001f || std::max(std::fabs(across), std::fabs(road)) > 300.0f ||
+        contacts > 16) {
+        return false;
+    }
+
+    float rolling  = omega * radius;
+    float expected = std::clamp((rolling - road) / std::max(std::fabs(road), 0.3f), -10.0f, 10.0f);
+    float way      = std::copysign(1.0f, (std::fabs(road) > 0.3f) ? road : rolling);
+
+    out.address    = address;
+    out.driven     = (flags & 0x10U) != 0;
+    out.touches    = contacts != 0;
+    out.rolling    = rolling;
+    out.road       = road;
+    out.slip       = along * way;
+    out.side       = side;
+    out.consistent = std::fabs(along - expected) <= (0.08f + 0.15f * std::fabs(along));
+    return true;
+}
+
+static WheelEvent ClassifyWheel(const WheelData& w, float throttle, float brake, WheelEvent before) {
+    if (!w.touches || !w.consistent) return WheelEvent::None;
+    float road    = std::fabs(w.road);
+    float rolling = std::fabs(w.rolling);
+    float braking = (w.road < -1.0f) ? throttle : brake;
+
+    if (braking > 0.1f && road >= 3.0f) {
+        if (w.slip <= -0.85f && rolling <= std::max(road * 0.1f, 0.4f)) {
+            return WheelEvent::Lock;
+        }
+        float from = (before == WheelEvent::Brake || before == WheelEvent::Lock) ? -0.10f : -0.18f;
+        if (w.slip <= from && road - std::min(rolling, road) >= 1.0f) {
+            return WheelEvent::Brake;
+        }
+    }
+    float from = (before == WheelEvent::Spin) ? 0.10f : 0.18f;
+    if (w.driven && w.slip >= from && rolling - road >= 1.0f && (road >= 1.0f || rolling >= 3.0f)) {
+        return WheelEvent::Spin;
+    }
+    return WheelEvent::None;
+}
+
+struct WheelDetector {
+    uint32_t  vehicle = 0;
+    WheelSeen seen[MOST_WHEELS]{};
+
+    WheelSlip Update(uint32_t veh_handle, const WheelData* wheels, size_t count,
+                     float throttle, float brake, uint64_t now) {
+        if (veh_handle != vehicle) {
+            *this = WheelDetector{};
+            vehicle = veh_handle;
+        }
+        WheelSlip out{};
+        out.valid = true;
+
+        bool spins = false;
+        float drive = 0.0f, side = 0.0f;
+        uint32_t driven = 0;
+
+        size_t n = std::min(count, MOST_WHEELS);
+        for (size_t i = 0; i < n; ++i) {
+            const WheelData& w = wheels[i];
+            WheelSeen& s = seen[i];
+
+            if (s.address != w.address || (now > s.last_ms && now - s.last_ms > 300)) {
+                s = WheelSeen{};
+                s.address = w.address;
+                s.since_ms = now;
+            }
+            s.last_ms = now;
+
+            WheelEvent does = ClassifyWheel(w, throttle, brake, s.found);
+            WheelEvent kind = (does == WheelEvent::Lock) ? WheelEvent::Brake : does;
+            if (kind != s.kind) {
+                s.kind = kind;
+                s.since_ms = now;
+                s.times = 0;
+            }
+            s.times++;
+            uint64_t lasted = (now >= s.since_ms) ? (now - s.since_ms) : 0;
+            bool sure = s.times >= 2 && (lasted >= 80 || (kind == WheelEvent::Spin && w.slip >= 0.65f && lasted >= 25));
+            s.found = sure ? does : WheelEvent::None;
+
+            if (!w.touches || !w.consistent) continue;
+
+            if (s.found == WheelEvent::Spin) spins = true;
+            if (s.found == WheelEvent::Brake || s.found == WheelEvent::Lock) {
+                out.brake = std::max(out.brake, std::clamp(-w.slip, 0.0f, 1.0f));
+            }
+            if (w.driven) {
+                driven++;
+                drive += std::clamp(w.slip, 0.0f, 1.0f);
+                side  += std::fabs(w.side);
+            }
+        }
+        if (driven > 0) {
+            out.drive = spins ? (drive / static_cast<float>(driven)) : 0.0f;
+            out.side  = side / static_cast<float>(driven);
+        }
+        return out;
+    }
+
+    WheelSlip Read(uint64_t base, float throttle, float brake, uint64_t now) {
+        uint64_t entity = 0;
+        uint32_t handle = 0;
+        if (!PlayersVehicle(base, entity, handle)) return {};
+        if ((handle & 0x003e0000U) != 0x00040000U) return {};
+
+        uint32_t stride = 0;
+        uint64_t map = 0, pools = 0;
+        if (!ReadVal(base + RVA_COMP_WIDTH, stride) ||
+            !ReadVal(base + RVA_COMP_MAP, map) ||
+            !ReadVal(base + RVA_COMP_POOLS, pools)) {
+            return {};
+        }
+
+        uint64_t comp = 0, size = 0;
+        if (!EcsSlotPtrWithSize(handle & INVALID_HANDLE_IDX, stride, map, pools, COMP_WHEELS, comp, size)) {
+            return {};
+        }
+        if (size != WHEELS_SIZE) return {};
+
+        uint8_t head[0xa0]{};
+        if (!ReadMem(comp, head, sizeof(head))) return {};
+        uint32_t count = ReadU32LE(head, 0x94);
+        if (ReadU64LE(head, 0x00) != base + RVA_WHEELS_VTABLE ||
+            (ReadU64LE(head, 0x08) & ~15ULL) != entity ||
+            count < 1 || count > MOST_WHEELS) {
+            return {};
+        }
+
+        uint64_t list = ReadU64LE(head, 0x98);
+        WheelData wheels[MOST_WHEELS]{};
+        for (uint32_t i = 0; i < count; ++i) {
+            uint64_t waddr = 0;
+            if (!ReadVal(list + 8ULL * i, waddr)) return {};
+            uint8_t meta[0x40]{};
+            if (!ReadMem(waddr + 0x1160ULL, meta, sizeof(meta))) return {};
+            if ((ReadU64LE(meta, 0x00) & ~15ULL) != entity || ReadU64LE(meta, 0x28) != waddr) {
+                return {};
+            }
+
+            float omega = 0.0f, radius = 0.0f;
+            uint32_t contacts = 0;
+            uint8_t slip_buf[0x40]{};
+            if (!ReadVal(waddr + 0x14ULL, omega) ||
+                !ReadMem(waddr + 0xb60ULL, slip_buf, sizeof(slip_buf)) ||
+                !ReadVal(waddr + 0x1290ULL, radius) ||
+                !ReadVal(waddr + 0xa0ULL, contacts)) {
+                return {};
+            }
+            if (!DecodeWheel(waddr, omega, slip_buf, ReadU32LE(meta, 0x38), radius, contacts, wheels[i])) {
+                return {};
+            }
+        }
+        return Update(handle, wheels, count, throttle, brake, now);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Модель отдачи транспорта (точный порт impulse.rs + вертикальные кочки)
+// ---------------------------------------------------------------------------
+struct VehicleSample {
+    bool      valid = false;
+    bool      airborne = false;
+    float     speed = 0.0f;
+    float     local[3]{}; // [lateral, forward, vertical]
+    float     engine_health = 1.0f;
+    float     throttle = 0.0f;
+    float     brake = 0.0f;
+    uint64_t  now = 0;
+    WheelSlip slip{};
+};
+
+static uint32_t GearForSpeed(float speed) {
+    if (speed < 5.0f)  return 1;
+    if (speed < 12.0f) return 2;
+    if (speed < 22.0f) return 3;
+    if (speed < 35.0f) return 4;
+    return 5;
+}
+
+struct VehicleEngine {
+    bool     have_prev = false;
+    uint64_t prev_ms = 0;
+    float    prev_speed = 0.0f;
+    float    prev_forward = 0.0f;
+    float    prev_vertical = 0.0f;
+    float    a_long = 0.0f;
+    bool     was_air = false;
+    uint32_t prev_gear = 1;
+    float    abs_phase = 0.0f;
+    float    damage_phase = 0.0f;
+    float    wheel_lt = 0.0f;
+    float    wheel_rt = 0.0f;
+    Pulse    shift{};
+    Pulse    impact{};
+    Pulse    landing{};
+    Pulse    bump{};
+
+    void Reset() { *this = VehicleEngine{}; }
+
+    void Update(const VehicleSample& s, const Config& c, float& out_lt, float& out_rt, float& out_bump) {
+        out_lt = 0.0f;
+        out_rt = 0.0f;
+        out_bump = 0.0f;
+        if (!s.valid) {
+            Reset();
+            return;
+        }
+        float lateral  = s.local[0];
+        float forward  = s.local[1];
+        float vertical = s.local[2];
+
+        if (!have_prev) {
+            Reset();
+            have_prev = true;
+            prev_ms = s.now;
+            prev_speed = s.speed;
+            prev_forward = forward;
+            prev_vertical = vertical;
+            was_air = s.airborne;
+            prev_gear = GearForSpeed(s.speed);
+            return;
+        }
+
+        float dt = (s.now > prev_ms) ? (static_cast<float>(s.now - prev_ms) / 1000.0f) : 0.0f;
+        if (dt <= 0.0001f || dt > 0.15f) dt = 1.0f / 60.0f;
+        prev_ms = s.now;
+
+        float speed = std::max(s.speed, 0.0f);
+        float slip_deg = std::atan2(std::fabs(lateral), std::max(std::fabs(forward), 2.5f)) * (180.0f / 3.14159265f);
+        float raw_long = (forward - prev_forward) / dt;
+        a_long += (std::clamp(raw_long, -60.0f, 60.0f) - a_long) * 0.25f;
+
+        float drop = prev_speed - speed;
+        if (!s.airborne && drop > 5.0f && c.impact_gain > 0.0f) {
+            impact = Pulse::start_pulse(s.now, 250, c.impact_gain * std::clamp(drop / 20.0f, 0.3f, 1.0f));
+        }
+        if (was_air && !s.airborne && c.landing_gain > 0.0f) {
+            landing = Pulse::start_pulse(s.now, 180, c.landing_gain * std::clamp(std::fabs(prev_vertical) / 15.0f, 0.2f, 1.0f));
+        }
+
+        // Мелкие кочки и поребрики по скачку вертикальной скорости подвески (когда на земле)
+        if (!was_air && !s.airborne && speed > 2.0f && c.surface_bump_gain > 0.0f) {
+            float dv_z = std::fabs(vertical - prev_vertical);
+            if (dv_z > 0.65f) {
+                float spd_k = eased(speed, 2.0f, 12.0f);
+                float strength = c.surface_bump_gain * eased(dv_z, 0.65f, 3.8f) * spd_k;
+                if (strength > bump.at(s.now)) {
+                    bump = Pulse::start_pulse(s.now, 85, strength);
+                }
+            }
+        }
+
+        uint32_t gear = GearForSpeed(speed);
+        if (gear > prev_gear && s.throttle > 0.25f && c.shift_gain > 0.0f) {
+            shift = Pulse::start_pulse(s.now, 120, c.shift_gain * s.throttle);
+        }
+        prev_gear = gear;
+
+        float throttle = std::clamp(s.throttle, 0.0f, 1.0f);
+        float brake    = std::clamp(s.brake, 0.0f, 1.0f);
+
+        // Левый курок: лёгкое сопротивление педали + 15 Гц ABS
+        float lt = 0.0f;
+        if (!s.airborne && brake > 0.18f && speed > 3.0f) {
+            lt = c.brake_gain * brake;
+        }
+        float abs_lvl = 0.0f;
+        if (s.slip.valid) {
+            float to = (!s.airborne && brake > 0.1f && speed > 3.0f) ? eased(s.slip.brake, 0.08f, 0.55f) : 0.0f;
+            wheel_lt = follow(wheel_lt, to, dt, 0.06f, 0.12f);
+            if (wheel_lt > 0.002f) abs_lvl = c.wheel_abs_gain * wheel_lt;
+        } else if (!s.airborne && brake > c.abs_min_brake && speed > 3.0f &&
+                   (a_long < -c.abs_min_decel || slip_deg > c.abs_min_slip_deg)) {
+            abs_lvl = c.abs_gain * brake;
+        }
+        if (abs_lvl > 0.0f) {
+            abs_phase += TAU * std::max(c.abs_freq_hz, 1.0f) * dt;
+            if (abs_phase > TAU) abs_phase -= TAU;
+            lt = std::max(lt, abs_lvl * (0.5f + 0.5f * std::sin(abs_phase)));
+        }
+
+        // Правый курок: пробуксовка ведущих колёс, боковой снос, переключения, повреждение двигателя
+        float rt = 0.0f;
+        if (s.slip.valid) {
+            float to = 0.0f;
+            if (!s.airborne && throttle > 0.1f && s.slip.drive > 0.0f) {
+                float even = std::clamp((s.slip.drive - 0.10f) / 0.75f, 0.0f, 1.0f);
+                float fast = 1.0f - 0.5f * eased(speed, 5.0f, 25.0f);
+                to
