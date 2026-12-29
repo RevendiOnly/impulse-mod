@@ -1,5 +1,7 @@
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <xinput.h>
 #include <tlhelp32.h>
@@ -26,7 +28,7 @@ using namespace Windows::Gaming::Input;
 static constexpr float TAU = 6.28318530717958647692f;
 
 // ---------------------------------------------------------------------------
-// Конфигурация (автоматически читается/создаётся в impulse.ini рядом с модом)
+// Конфигурация (автоматически читается/дополняется в impulse.ini рядом с модом)
 // ---------------------------------------------------------------------------
 struct Config {
     float gain               = 1.00f;
@@ -54,18 +56,22 @@ struct Config {
     float wheel_side_gain     = 0.35f;
 
     // Переключения, повреждения, удары, приземления
-    float shift_gain          = 0.00f; // По умолчанию выключено
+    float shift_gain          = 0.00f;
     float damage_gain         = 0.22f;
     float impact_gain         = 0.60f;
     float landing_gain        = 0.55f;
 
-    // Отклик поверхности дороги в стиле Forza (кочки/поребрики + гравий/грунт)
+    // Отклик поверхности дороги в стиле Forza
     float surface_bump_gain   = 0.28f;
     float surface_grain_gain  = 0.22f;
 
-    // Пешком: прицеливание и стрельба
-    float aim_click_gain      = 0.15f;
-    float shot_gain           = 0.95f;
+    // Пешком: прицеливание и стрельба в стиле S.T.A.L.K.E.R. 2
+    float aim_pull_gain       = 0.36f; // Тяжесть хода при вскидывании (LT)
+    float aim_lock_gain       = 0.42f; // Толчок фиксации прицела (LT)
+    float aim_hold_gain       = 0.13f; // Лёгкий вес при удержании прицела (LT, 0 = тишина)
+    float trigger_pull_gain   = 0.34f; // Натяжение свободного хода спуска (RT)
+    float trigger_wall_gain   = 0.38f; // Щелчок «ступеньки» перед выстрелом (RT)
+    float shot_gain           = 0.95f; // Отдача выстрела (RT)
     float shot_freq_hz        = 18.0f;
 
     bool  log_telemetry       = false;
@@ -145,7 +151,7 @@ static void ResetLogFile() {
     EnterCriticalSection(&g_log_cs);
     FILE* f = nullptr;
     if (fopen_s(&f, g_log_path.c_str(), "w") == 0 && f) {
-        fprintf(f, "--- ImpulseTriggersMod (Telemetry + Forza Surface + Weapons) ---\n");
+        fprintf(f, "--- ImpulseTriggersMod (Telemetry + Forza Surface + STALKER2 Weapons) ---\n");
         fclose(f);
     }
     LeaveCriticalSection(&g_log_cs);
@@ -167,10 +173,15 @@ static void LogFmt(const char* fmt, ...) {
     LeaveCriticalSection(&g_log_cs);
 }
 
-static float ReadIniFloat(const char* section, const char* key, float def) {
+static float ReadOrAddIniFloat(const char* section, const char* key, float def) {
     char buf[64]{};
     DWORD n = GetPrivateProfileStringA(section, key, "", buf, sizeof(buf), g_ini_path.c_str());
-    if (n == 0) return def;
+    if (n == 0) {
+        char def_str[32]{};
+        sprintf_s(def_str, "%.2f", def);
+        WritePrivateProfileStringA(section, key, def_str, g_ini_path.c_str());
+        return def;
+    }
     char* end = nullptr;
     float v = std::strtof(buf, &end);
     return (end != buf && std::isfinite(v)) ? v : def;
@@ -200,8 +211,13 @@ static void LoadOrCreateIni() {
                 "surface_bump_gain=0.28\n"
                 "surface_grain_gain=0.22\n\n"
                 "[Weapons]\n"
-                "; Прицеливание (короткий щелчок на LT, 0 = выкл) и отдача стрельбы (RT)\n"
-                "aim_click_gain=0.15\n"
+                "; Прицеливание (LT): плавный ход, толчок фиксации, вес удержания\n"
+                "aim_pull_gain=0.36\n"
+                "aim_lock_gain=0.42\n"
+                "aim_hold_gain=0.13\n"
+                "; Стрельба (RT): плавный ход спуска, ступенька перед выстрелом, отдача\n"
+                "trigger_pull_gain=0.34\n"
+                "trigger_wall_gain=0.38\n"
                 "shot_gain=0.95\n"
             );
             fclose(f);
@@ -209,23 +225,27 @@ static void LoadOrCreateIni() {
         }
     }
 
-    g_cfg.gain               = std::clamp(ReadIniFloat("General", "gain", g_cfg.gain), 0.0f, 2.0f);
-    g_cfg.log_telemetry      = ReadIniFloat("General", "log_telemetry", 0.0f) >= 0.5f;
+    g_cfg.gain               = std::clamp(ReadOrAddIniFloat("General", "gain", g_cfg.gain), 0.0f, 2.0f);
+    g_cfg.log_telemetry      = ReadOrAddIniFloat("General", "log_telemetry", 0.0f) >= 0.5f;
 
-    g_cfg.brake_gain         = std::clamp(ReadIniFloat("Vehicle", "brake_gain", g_cfg.brake_gain), 0.0f, 1.0f);
-    g_cfg.wheel_abs_gain     = std::clamp(ReadIniFloat("Vehicle", "wheel_abs_gain", g_cfg.wheel_abs_gain), 0.0f, 1.0f);
-    g_cfg.wheel_drive_gain   = std::clamp(ReadIniFloat("Vehicle", "wheel_drive_gain", g_cfg.wheel_drive_gain), 0.0f, 1.0f);
-    g_cfg.wheel_side_gain    = std::clamp(ReadIniFloat("Vehicle", "wheel_side_gain", g_cfg.wheel_side_gain), 0.0f, 1.0f);
-    g_cfg.shift_gain         = std::clamp(ReadIniFloat("Vehicle", "shift_gain", g_cfg.shift_gain), 0.0f, 1.0f);
-    g_cfg.damage_gain        = std::clamp(ReadIniFloat("Vehicle", "damage_gain", g_cfg.damage_gain), 0.0f, 1.0f);
-    g_cfg.impact_gain        = std::clamp(ReadIniFloat("Vehicle", "impact_gain", g_cfg.impact_gain), 0.0f, 1.0f);
-    g_cfg.landing_gain       = std::clamp(ReadIniFloat("Vehicle", "landing_gain", g_cfg.landing_gain), 0.0f, 1.0f);
+    g_cfg.brake_gain         = std::clamp(ReadOrAddIniFloat("Vehicle", "brake_gain", g_cfg.brake_gain), 0.0f, 1.0f);
+    g_cfg.wheel_abs_gain     = std::clamp(ReadOrAddIniFloat("Vehicle", "wheel_abs_gain", g_cfg.wheel_abs_gain), 0.0f, 1.0f);
+    g_cfg.wheel_drive_gain   = std::clamp(ReadOrAddIniFloat("Vehicle", "wheel_drive_gain", g_cfg.wheel_drive_gain), 0.0f, 1.0f);
+    g_cfg.wheel_side_gain    = std::clamp(ReadOrAddIniFloat("Vehicle", "wheel_side_gain", g_cfg.wheel_side_gain), 0.0f, 1.0f);
+    g_cfg.shift_gain         = std::clamp(ReadOrAddIniFloat("Vehicle", "shift_gain", g_cfg.shift_gain), 0.0f, 1.0f);
+    g_cfg.damage_gain        = std::clamp(ReadOrAddIniFloat("Vehicle", "damage_gain", g_cfg.damage_gain), 0.0f, 1.0f);
+    g_cfg.impact_gain        = std::clamp(ReadOrAddIniFloat("Vehicle", "impact_gain", g_cfg.impact_gain), 0.0f, 1.0f);
+    g_cfg.landing_gain       = std::clamp(ReadOrAddIniFloat("Vehicle", "landing_gain", g_cfg.landing_gain), 0.0f, 1.0f);
 
-    g_cfg.surface_bump_gain  = std::clamp(ReadIniFloat("Surface", "surface_bump_gain", g_cfg.surface_bump_gain), 0.0f, 1.0f);
-    g_cfg.surface_grain_gain = std::clamp(ReadIniFloat("Surface", "surface_grain_gain", g_cfg.surface_grain_gain), 0.0f, 1.0f);
+    g_cfg.surface_bump_gain  = std::clamp(ReadOrAddIniFloat("Surface", "surface_bump_gain", g_cfg.surface_bump_gain), 0.0f, 1.0f);
+    g_cfg.surface_grain_gain = std::clamp(ReadOrAddIniFloat("Surface", "surface_grain_gain", g_cfg.surface_grain_gain), 0.0f, 1.0f);
 
-    g_cfg.aim_click_gain     = std::clamp(ReadIniFloat("Weapons", "aim_click_gain", g_cfg.aim_click_gain), 0.0f, 1.0f);
-    g_cfg.shot_gain          = std::clamp(ReadIniFloat("Weapons", "shot_gain", g_cfg.shot_gain), 0.0f, 1.5f);
+    g_cfg.aim_pull_gain      = std::clamp(ReadOrAddIniFloat("Weapons", "aim_pull_gain", g_cfg.aim_pull_gain), 0.0f, 1.0f);
+    g_cfg.aim_lock_gain      = std::clamp(ReadOrAddIniFloat("Weapons", "aim_lock_gain", g_cfg.aim_lock_gain), 0.0f, 1.0f);
+    g_cfg.aim_hold_gain      = std::clamp(ReadOrAddIniFloat("Weapons", "aim_hold_gain", g_cfg.aim_hold_gain), 0.0f, 1.0f);
+    g_cfg.trigger_pull_gain  = std::clamp(ReadOrAddIniFloat("Weapons", "trigger_pull_gain", g_cfg.trigger_pull_gain), 0.0f, 1.0f);
+    g_cfg.trigger_wall_gain  = std::clamp(ReadOrAddIniFloat("Weapons", "trigger_wall_gain", g_cfg.trigger_wall_gain), 0.0f, 1.0f);
+    g_cfg.shot_gain          = std::clamp(ReadOrAddIniFloat("Weapons", "shot_gain", g_cfg.shot_gain), 0.0f, 1.5f);
 }
 
 // ---------------------------------------------------------------------------
@@ -728,7 +748,7 @@ struct VehicleSample {
     bool      valid = false;
     bool      airborne = false;
     float     speed = 0.0f;
-    float     local[3]{}; // [lateral, forward, vertical]
+    float     local[3]{};
     float     engine_health = 1.0f;
     float     throttle = 0.0f;
     float     brake = 0.0f;
@@ -805,7 +825,6 @@ struct VehicleEngine {
             landing = Pulse::start_pulse(s.now, 180, c.landing_gain * std::clamp(std::fabs(prev_vertical) / 15.0f, 0.2f, 1.0f));
         }
 
-        // Мелкие кочки и поребрики по скачку вертикальной скорости подвески (когда на земле)
         if (!was_air && !s.airborne && speed > 2.0f && c.surface_bump_gain > 0.0f) {
             float dv_z = std::fabs(vertical - prev_vertical);
             if (dv_z > 0.65f) {
@@ -826,7 +845,6 @@ struct VehicleEngine {
         float throttle = std::clamp(s.throttle, 0.0f, 1.0f);
         float brake    = std::clamp(s.brake, 0.0f, 1.0f);
 
-        // Левый курок: лёгкое сопротивление педали + 15 Гц ABS
         float lt = 0.0f;
         if (!s.airborne && brake > 0.18f && speed > 3.0f) {
             lt = c.brake_gain * brake;
@@ -846,7 +864,6 @@ struct VehicleEngine {
             lt = std::max(lt, abs_lvl * (0.5f + 0.5f * std::sin(abs_phase)));
         }
 
-        // Правый курок: пробуксовка ведущих колёс, боковой снос, переключения, повреждение двигателя
         float rt = 0.0f;
         if (s.slip.valid) {
             float to = 0.0f;
@@ -907,15 +924,12 @@ static std::atomic<bool>     g_script_hooked{ false };
 static std::atomic<bool>     g_script_faulted{ false };
 static std::atomic<uint64_t> g_title_base{ 0 };
 
-// От WGI к скрипту
 static std::atomic<float>    g_pad_lt{ 0.0f };
 static std::atomic<float>    g_pad_rt{ 0.0f };
 
-// От XInputSetState к WGI
 static std::atomic<float>    g_game_low{ 0.0f };
 static std::atomic<float>    g_game_high{ 0.0f };
 
-// От скрипта к WGI
 static std::atomic<bool>     g_in_play{ false };
 static std::atomic<bool>     g_in_vehicle{ false };
 static std::atomic<bool>     g_airborne{ false };
@@ -926,7 +940,6 @@ static std::atomic<float>    g_veh_lt{ 0.0f };
 static std::atomic<float>    g_veh_rt{ 0.0f };
 static std::atomic<float>    g_veh_bump{ 0.0f };
 
-// Состояние на потоке скриптов
 static VehicleEngine         g_engine{};
 static WheelDetector         g_wheels{};
 static std::atomic<uint64_t> g_last_telem_log{ 0 };
@@ -1194,13 +1207,25 @@ static void ImpulseLoop() {
 
     float    prev_low        = 0.0f;
     float    prev_high       = 0.0f;
+    float    prev_lt_in      = 0.0f;
+    float    prev_rt_in      = 0.0f;
+
     float    shot_phase      = 0.0f;
     float    grain_phase     = 0.0f;
+    float    lt_tex_phase    = 0.0f;
+    float    rt_tex_phase    = 0.0f;
     float    surface_smooth  = 0.0f;
-    bool     was_aiming      = false;
-    uint64_t high_hold_ms    = 0;
+    float    lt_pull_smooth  = 0.0f;
+    float    rt_pull_smooth  = 0.0f;
 
-    Pulse aim_pulse{};
+    bool     aim_locked      = false;
+    bool     rt_wall_passed  = false;
+    uint64_t high_hold_ms    = 0;
+    uint64_t lt_moving_until = 0;
+    uint64_t rt_moving_until = 0;
+
+    Pulse aim_lock_pulse{};
+    Pulse rt_wall_pulse{};
     Pulse shot_pulse{};
     Pulse foot_impact_pulse{};
 
@@ -1210,6 +1235,17 @@ static void ImpulseLoop() {
     bool     logged_pad     = false;
     bool     logged_fault   = false;
     bool     logged_wheels  = false;
+
+    auto ResetWeaponState = [&]() {
+        aim_locked      = false;
+        rt_wall_passed  = false;
+        lt_moving_until = 0;
+        rt_moving_until = 0;
+        lt_pull_smooth  = 0.0f;
+        rt_pull_smooth  = 0.0f;
+        aim_lock_pulse  = {};
+        rt_wall_pulse   = {};
+    };
 
     while (g_running.load(std::memory_order_acquire)) {
         uint64_t now = now_ms();
@@ -1226,7 +1262,6 @@ static void ImpulseLoop() {
             LogFmt("SUCCESS: Live wheel slip telemetry active (wheels.rs)");
         }
 
-        // Раз в секунду ищем XInput и образ игры, пока оба не подключены
         if (now - last_scan >= 1000) {
             last_scan = now;
             if (!g_xinput_fired.load(std::memory_order_relaxed)) {
@@ -1237,7 +1272,6 @@ static void ImpulseLoop() {
             }
         }
 
-        // Раз в 2 секунды проверяем наличие ровно 1 Xbox геймпада в WGI
         if (now - last_pad_check >= 2000 || !logged_pad) {
             last_pad_check = now;
             try {
@@ -1287,15 +1321,14 @@ static void ImpulseLoop() {
                     bool in_veh  = g_in_vehicle.load(std::memory_order_relaxed);
 
                     if (!in_play) {
-                        // Меню / пауза — курки полностью молчат
-                        was_aiming = false;
+                        ResetWeaponState();
                         high_hold_ms = 0;
                         surface_smooth = 0.0f;
                     } else if (in_veh) {
                         // ---------------------------------------------------
                         // В МАШИНЕ: физика колёс + слой поверхности Forza
                         // ---------------------------------------------------
-                        was_aiming = false;
+                        ResetWeaponState();
                         out_lt = g_veh_lt.load(std::memory_order_relaxed);
                         out_rt = g_veh_rt.load(std::memory_order_relaxed);
 
@@ -1307,22 +1340,18 @@ static void ImpulseLoop() {
                         if (!air && speed > 1.5f) {
                             float spd_k = eased(speed, 1.5f, 12.0f);
 
-                            // 1) Кочки / поребрики / стыки (game_low мгновенно + вертикальный толчок)
                             float low_bump = 0.0f;
                             if (game_low > 0.035f && g_cfg.surface_bump_gain > 0.0f) {
                                 low_bump = g_cfg.surface_bump_gain * std::clamp(game_low * 1.15f, 0.0f, 1.0f) * spd_k;
                             }
                             surface_lvl = std::max(low_bump, bump);
 
-                            // 2) Шероховатость покрытия: гравий, грунт, трава, ребристые полосы
                             if (game_high > 0.04f) {
                                 high_hold_ms += static_cast<uint64_t>(dt * 1000.0f);
                             } else {
                                 high_hold_ms = 0;
                             }
 
-                            // Короткие толчки КПП (low=0, high < 150 мс) отсекаются;
-                            // длительный гравий/грунт и поребрики (с low) проходят сразу
                             bool is_surface_grain = (high_hold_ms >= 150) || (game_high > 0.04f && game_low > 0.035f);
                             float grain_target = 0.0f;
                             if (is_surface_grain && g_cfg.surface_grain_gain > 0.0f) {
@@ -1343,7 +1372,7 @@ static void ImpulseLoop() {
                         out_rt = std::max(out_rt, surface_lvl);
                     } else {
                         // ---------------------------------------------------
-                        // ПЕШКОМ: прицеливание (только с оружием) + стрельба
+                        // ПЕШКОМ: прицеливание и стрельба в стиле S.T.A.L.K.E.R. 2
                         // ---------------------------------------------------
                         high_hold_ms = 0;
                         surface_smooth = 0.0f;
@@ -1352,17 +1381,85 @@ static void ImpulseLoop() {
                         bool lt_held = lt_in > 0.20f;
                         bool rt_held = rt_in > 0.20f;
 
-                        // Мягкий щелчок входа в прицел (только если в руках оружие)
-                        if (armed && lt_held && !was_aiming && g_cfg.aim_click_gain > 0.0f) {
-                            aim_pulse = Pulse::start_pulse(now, 38, g_cfg.aim_click_gain);
-                        }
-                        was_aiming = (armed && lt_held);
+                        if (armed) {
+                            // Ловим даже очень медленное нажатие (шаг датчика 1/255 ≈ 0.0039)
+                            if (lt_in > prev_lt_in + 0.001f) {
+                                lt_moving_until = now + 220;
+                            } else if (lt_in < prev_lt_in - 0.015f || lt_in <= 0.04f) {
+                                lt_moving_until = 0;
+                            }
 
-                        // Стрельба (одиночные + очереди)
+                            if (rt_in > prev_rt_in + 0.001f) {
+                                rt_moving_until = now + 220;
+                            } else if (rt_in < prev_rt_in - 0.015f || rt_in <= 0.04f) {
+                                rt_moving_until = 0;
+                            }
+
+                            // 1) ЛЕВЫЙ КУРОК (LT): плавное вскидывание + фиксация + удержание
+                            float lt_target = 0.0f;
+                            if (lt_in > 0.04f) {
+                                if (now < lt_moving_until && g_cfg.aim_pull_gain > 0.0f) {
+                                    float travel = eased(lt_in, 0.04f, 0.85f);
+                                    lt_tex_phase += TAU * 24.0f * dt;
+                                    if (lt_tex_phase > TAU) lt_tex_phase -= TAU;
+                                    float tex = 0.84f + 0.16f * std::sin(lt_tex_phase);
+                                    lt_target = g_cfg.aim_pull_gain * (0.35f + 0.65f * travel) * tex;
+                                }
+                                if (lt_in >= 0.45f) {
+                                    if (!aim_locked) {
+                                        aim_locked = true;
+                                        if (g_cfg.aim_lock_gain > 0.0f) {
+                                            aim_lock_pulse = Pulse::start_pulse(now, 90, g_cfg.aim_lock_gain);
+                                        }
+                                    }
+                                    if (g_cfg.aim_hold_gain > 0.0f) {
+                                        lt_target = std::max(lt_target, g_cfg.aim_hold_gain);
+                                    }
+                                }
+                            }
+                            if (lt_in < 0.25f) {
+                                aim_locked = false;
+                            }
+                            float lt_down_tc = (lt_in <= 0.04f) ? 0.04f : 0.16f;
+                            lt_pull_smooth = follow(lt_pull_smooth, lt_target, dt, 0.03f, lt_down_tc);
+                            out_lt = std::max(out_lt, lt_pull_smooth);
+
+                            // 2) ПРАВЫЙ КУРОК (RT): натяжение спуска + «ступенька» перед срывом
+                            float rt_target = 0.0f;
+                            if (rt_in > 0.04f) {
+                                if (total_rumble < 0.04f && now < rt_moving_until && g_cfg.trigger_pull_gain > 0.0f) {
+                                    float pull = eased(rt_in, 0.04f, 0.55f);
+                                    rt_tex_phase += TAU * 28.0f * dt;
+                                    if (rt_tex_phase > TAU) rt_tex_phase -= TAU;
+                                    float tex = 0.82f + 0.18f * std::sin(rt_tex_phase);
+                                    rt_target = g_cfg.trigger_pull_gain * (0.35f + 0.65f * pull) * tex;
+                                }
+                                if (rt_in >= 0.32f && !rt_wall_passed) {
+                                    rt_wall_passed = true;
+                                    if (g_cfg.trigger_wall_gain > 0.0f) {
+                                        rt_wall_pulse = Pulse::start_pulse(now, 65, g_cfg.trigger_wall_gain);
+                                    }
+                                }
+                            }
+                            if (rt_in < 0.15f) {
+                                rt_wall_passed = false;
+                            }
+                            if (total_rumble >= 0.04f) {
+                                rt_pull_smooth = 0.0f;
+                            } else {
+                                float rt_down_tc = (rt_in <= 0.04f) ? 0.04f : 0.12f;
+                                rt_pull_smooth = follow(rt_pull_smooth, rt_target, dt, 0.025f, rt_down_tc);
+                                out_rt = std::max(out_rt, rt_pull_smooth);
+                            }
+                        } else {
+                            ResetWeaponState();
+                        }
+
+                        // 3) Стрельба (одиночные + очереди)
                         if (rt_held && total_rumble > 0.04f) {
                             if (delta_high > 0.05f || delta_low > 0.08f) {
-                                float power = std::clamp(total_rumble * g_cfg.shot_gain, 0.25f, 1.0f);
-                                shot_pulse = Pulse::start_pulse(now, 75, power);
+                                float power = std::clamp(total_rumble * g_cfg.shot_gain, 0.28f, 1.0f);
+                                shot_pulse = Pulse::start_pulse(now, 85, power);
                             }
                             shot_phase += TAU * g_cfg.shot_freq_hz * dt;
                             if (shot_phase > TAU) shot_phase -= TAU;
@@ -1371,24 +1468,23 @@ static void ImpulseLoop() {
                             out_rt = std::max(out_rt, sustained);
 
                             if (lt_held) {
-                                // Лёгкий ответ в левый курок при стрельбе из прицела
-                                out_lt = std::max(out_lt, std::clamp(total_rumble * 0.16f, 0.0f, 0.18f));
+                                // Ответная отдача в левый курок при стрельбе из прицела
+                                out_lt = std::max(out_lt, std::clamp(total_rumble * 0.26f, 0.0f, 0.30f));
                             }
                         }
 
-                        // Взрывы / сильные удары рядом с персонажем
+                        // 4) Взрывы / сильные удары рядом с персонажем
                         if (!rt_held && (delta_low > 0.32f || delta_high > 0.38f)) {
                             float power = std::clamp(total_rumble * g_cfg.impact_gain, 0.25f, 0.85f);
                             foot_impact_pulse = Pulse::start_pulse(now, 160, power);
                         }
 
-                        out_lt = std::max({ out_lt, aim_pulse.at(now), foot_impact_pulse.at(now) });
-                        out_rt = std::max({ out_rt, shot_pulse.at(now), foot_impact_pulse.at(now) });
+                        out_lt = std::max({ out_lt, aim_lock_pulse.at(now), foot_impact_pulse.at(now) });
+                        out_rt = std::max({ out_rt, rt_wall_pulse.at(now), shot_pulse.at(now), foot_impact_pulse.at(now) });
                     }
                 } else {
-                    // Резервный режим, пока SCRIPT_UPDATE ещё не подцепился
                     if (rt_in > 0.20f && total_rumble > 0.06f && (delta_high > 0.06f || delta_low > 0.10f)) {
-                        shot_pulse = Pulse::start_pulse(now, 75, std::clamp(total_rumble * g_cfg.shot_gain, 0.25f, 1.0f));
+                        shot_pulse = Pulse::start_pulse(now, 85, std::clamp(total_rumble * g_cfg.shot_gain, 0.28f, 1.0f));
                     }
                     out_rt = shot_pulse.at(now);
                 }
@@ -1400,8 +1496,10 @@ static void ImpulseLoop() {
                 vib.RightTrigger = shape(out_rt, g_cfg);
                 pad.Vibration(vib);
 
-                prev_low  = game_low;
-                prev_high = game_high;
+                prev_low   = game_low;
+                prev_high  = game_high;
+                prev_lt_in = lt_in;
+                prev_rt_in = rt_in;
             } catch (...) {
                 pad = nullptr;
                 g_wgi_driving.store(false, std::memory_order_release);
