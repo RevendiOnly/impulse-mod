@@ -21,19 +21,23 @@ using namespace winrt;
 using namespace Windows::Gaming::Input;
 
 // ---------------------------------------------------------------------------
-// Конфигурация (базовые параметры из impulse.rs + стрельба)
+// Конфигурация (база из impulse.rs + стрельба + фильтр передач)
 // ---------------------------------------------------------------------------
 struct Config {
-    float gain          = 1.0f;
-    float abs_freq_hz   = 15.0f;
-    float shot_freq_hz  = 18.0f;
-    float abs_min_brake = 0.55f;
-    float abs_gain      = 0.35f;
-    float brake_gain    = 0.16f;
-    float shot_gain     = 0.95f;
-    float impact_gain   = 0.70f;
-    float motor_floor   = 0.08f;
-    float max_trigger   = 1.0f;
+    float gain                   = 1.0f;
+    float abs_freq_hz            = 15.0f;
+    float shot_freq_hz           = 18.0f;
+    float abs_min_brake          = 0.55f;
+    float abs_gain               = 0.34f;
+    float brake_gain             = 0.14f;
+    float shot_gain              = 0.95f;
+    float impact_gain            = 0.70f;
+    float motor_floor            = 0.08f;
+    float max_trigger            = 1.0f;
+
+    // Фильтр переключений передач при удержании газа
+    float shift_filter_threshold = 0.32f; // Ниже этого на ровном газе — не выстрел
+    uint64_t shift_filter_ms     = 200;   // Короче 200 мс — переключение, игнорируем
 };
 
 static constexpr float TAU = 6.28318530717958647692f;
@@ -126,7 +130,7 @@ static std::atomic<float> g_game_low{ 0.0f };
 static std::atomic<float> g_game_high{ 0.0f };
 
 // ---------------------------------------------------------------------------
-// Безопасные MinHook-трамплины для XInputSetState (до 4 разных DLL)
+// MinHook-трамплины для XInputSetState
 // ---------------------------------------------------------------------------
 using XInputSetState_t = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
 
@@ -150,7 +154,6 @@ static DWORD HandleXInputSetState(int idx, DWORD dwUserIndex, XINPUT_VIBRATION* 
             LogFmt("SUCCESS: Non-zero rumble captured! low=%.3f high=%.3f", low, high);
         }
 
-        // Берём управление только когда WGI реально ведёт единственный геймпад
         if (g_wgi_driving.load(std::memory_order_acquire)) {
             return ERROR_SUCCESS;
         }
@@ -197,44 +200,9 @@ static void HookAllXInputDlls() {
                 g_hooked_targets[slot] = fn;
                 g_hook_count++;
                 LogFmt("Hooked XInputSetState in %s (slot %d)", name, slot);
-            } else {
-                LogFmt("MH_EnableHook failed for %s: status=%d", name, static_cast<int>(st));
             }
-        } else {
-            LogFmt("MH_CreateHook failed for %s: status=%d", name, static_cast<int>(st));
         }
     }
-}
-
-static void LogProcessAndInputModules() {
-    char exePath[MAX_PATH]{};
-    GetModuleFileNameA(nullptr, exePath, MAX_PATH);
-    LogFmt("Process EXE: %s", exePath);
-
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-    if (snap == INVALID_HANDLE_VALUE) return;
-
-    MODULEENTRY32W me{};
-    me.dwSize = sizeof(me);
-    if (Module32FirstW(snap, &me)) {
-        do {
-            std::string lower;
-            for (const wchar_t* p = me.szModule; *p; ++p) {
-                wchar_t c = *p;
-                if (c >= L'A' && c <= L'Z') c = c - L'A' + L'a';
-                lower.push_back(c < 128 ? static_cast<char>(c) : '?');
-            }
-            if (lower.find("xinput") != std::string::npos ||
-                lower.find("sdl") != std::string::npos ||
-                lower.find("gameinput") != std::string::npos ||
-                lower.find("dinput") != std::string::npos ||
-                lower.find("gaming") != std::string::npos ||
-                lower.find("vodka") != std::string::npos) {
-                LogFmt("Loaded input/engine module: %s", lower.c_str());
-            }
-        } while (Module32NextW(snap, &me));
-    }
-    CloseHandle(snap);
 }
 
 // ---------------------------------------------------------------------------
@@ -247,25 +215,24 @@ static void ImpulseLoop() {
     try {
         init_apartment(apartment_type::multi_threaded);
         com_ok = true;
-    } catch (const hresult_error& e) {
-        LogFmt("WinRT init_apartment warning: hr=0x%08X", static_cast<unsigned>(e.code()));
-    } catch (...) {
-        LogFmt("WinRT init_apartment unknown error");
-    }
+    } catch (...) {}
 
     MH_STATUS mh = MH_Initialize();
     LogFmt("MH_Initialize status=%d", static_cast<int>(mh));
-
-    LogProcessAndInputModules();
     HookAllXInputDlls();
 
     Config cfg{};
     Gamepad pad{ nullptr };
 
-    float prev_low  = 0.0f;
-    float prev_high = 0.0f;
-    float abs_phase = 0.0f;
-    float shot_phase = 0.0f;
+    float prev_low      = 0.0f;
+    float prev_high     = 0.0f;
+    float abs_phase     = 0.0f;
+    float shot_phase    = 0.0f;
+    float virtual_speed = 0.0f;
+
+    bool     prev_rt_held   = false;
+    uint64_t rt_press_ms    = 0;
+    uint64_t rumble_hold_ms = 0;
 
     Pulse shot_pulse{};
     Pulse impact_pulse{};
@@ -274,7 +241,6 @@ static void ImpulseLoop() {
     uint64_t last_pad_check = 0;
     uint64_t last_hook_scan = 0;
     bool logged_pad_state = false;
-    bool logged_modules_late = false;
 
     while (g_running.load(std::memory_order_acquire)) {
         uint64_t now = now_ms();
@@ -282,18 +248,11 @@ static void ImpulseLoop() {
         if (dt <= 0.0001f || dt > 0.15f) dt = 0.012f;
         prev_ms = now;
 
-        // Повторно ищем подгрузившиеся XInput DLL, пока хук не сработал
         if (!g_hook_fired.load(std::memory_order_relaxed) && (now - last_hook_scan >= 1000)) {
             last_hook_scan = now;
             HookAllXInputDlls();
-            if (!logged_modules_late && now >= 5000) {
-                logged_modules_late = true;
-                LogFmt("5s check: re-scanning loaded input modules...");
-                LogProcessAndInputModules();
-            }
         }
 
-        // Раз в 2 секунды проверяем наличие ровно 1 геймпада в WGI (как в impulse.rs)
         if (now - last_pad_check >= 2000 || !logged_pad_state) {
             last_pad_check = now;
             try {
@@ -311,10 +270,6 @@ static void ImpulseLoop() {
                     }
                 }
                 logged_pad_state = true;
-            } catch (const hresult_error& e) {
-                pad = nullptr;
-                g_wgi_driving.store(false, std::memory_order_release);
-                LogFmt("WGI enumerate error: hr=0x%08X", static_cast<unsigned>(e.code()));
             } catch (...) {
                 pad = nullptr;
                 g_wgi_driving.store(false, std::memory_order_release);
@@ -325,50 +280,152 @@ static void ImpulseLoop() {
             try {
                 auto reading = pad.GetCurrentReading();
 
-                float game_low  = g_game_low.load(std::memory_order_relaxed);
-                float game_high = g_game_high.load(std::memory_order_relaxed);
+                float game_low     = g_game_low.load(std::memory_order_relaxed);
+                float game_high    = g_game_high.load(std::memory_order_relaxed);
                 float total_rumble = std::max(game_low, game_high);
 
                 float lt_in = static_cast<float>(reading.LeftTrigger);
                 float rt_in = static_cast<float>(reading.RightTrigger);
 
-                bool lt_held = lt_in > 0.20f;
+                bool lt_held = lt_in > 0.18f;
                 bool rt_held = rt_in > 0.20f;
+
+                if (rt_held && !prev_rt_held) {
+                    rt_press_ms = now;
+                    rumble_hold_ms = 0;
+                }
+                prev_rt_held = rt_held;
+                uint64_t rt_held_ms = rt_held ? (now - rt_press_ms) : 0;
 
                 float delta_high = std::max(0.0f, game_high - prev_high);
                 float delta_low  = std::max(0.0f, game_low - prev_low);
 
+                // Сброс виртуальной скорости при выходе из авто (Y) или открытии меню (Menu)
+                uint32_t btns = static_cast<uint32_t>(reading.Buttons);
+                uint32_t reset_mask = static_cast<uint32_t>(GamepadButtons::Menu) |
+                                      static_cast<uint32_t>(GamepadButtons::Y);
+                if ((btns & reset_mask) != 0) {
+                    virtual_speed = 0.0f;
+                }
+
+                // Оценка набранного хода машины для плавного тормоза без вибрации игры
+                if (rt_in > 0.30f && lt_in < 0.15f) {
+                    if (total_rumble < 0.35f) {
+                        virtual_speed = std::min(1.0f, virtual_speed + dt * (0.45f * rt_in));
+                    } else {
+                        // Сильная вибрация (стрельба от бедра или авария) — не копим скорость
+                        virtual_speed = std::max(0.0f, virtual_speed - dt * 0.50f);
+                    }
+                } else if (lt_in > 0.18f && rt_in < 0.15f) {
+                    // Торможение — скорость быстро падает до полной остановки
+                    virtual_speed = std::max(0.0f, virtual_speed - dt * (0.35f + 0.55f * lt_in));
+                } else if (lt_in > 0.18f && rt_in > 0.18f) {
+                    // Прицел + выстрел или бернаут
+                    virtual_speed = std::max(0.0f, virtual_speed - dt * 1.50f);
+                } else {
+                    // Движение накатом
+                    virtual_speed = std::max(0.0f, virtual_speed - dt * 0.22f);
+                }
+
                 float out_lt = 0.0f;
                 float out_rt = 0.0f;
 
-                // 1. Правый курок (выстрелы одиночные + очереди, пробуксовка/газ при вибрации)
-                if (rt_held && total_rumble > 0.04f) {
-                    if (delta_high > 0.05f || delta_low > 0.08f) {
-                        float power = std::clamp(total_rumble * cfg.shot_gain, 0.25f, 1.0f);
-                        shot_pulse = Pulse::start_pulse(now, 75, power);
+                // -----------------------------------------------------------
+                // 1. Правый курок (стрельба + тяжёлая пробуксовка без толчков КПП)
+                // -----------------------------------------------------------
+                if (lt_held && rt_held) {
+                    // Стрельба из прицела (или бернаут): максимально отзывчиво
+                    if (total_rumble > 0.04f) {
+                        if (delta_high > 0.05f || delta_low > 0.08f) {
+                            float power = std::clamp(total_rumble * cfg.shot_gain, 0.25f, 1.0f);
+                            shot_pulse = Pulse::start_pulse(now, 75, power);
+                        }
+                        shot_phase += TAU * cfg.shot_freq_hz * dt;
+                        if (shot_phase > TAU) shot_phase -= TAU;
+                        float mod = 0.65f + 0.35f * std::sin(shot_phase);
+                        float sustained = std::clamp((game_high * 0.65f + game_low * 0.25f) * mod, 0.0f, 0.78f);
+                        out_rt = std::max(out_rt, sustained);
                     }
-                    // Непрерывная отдача для автоматического огня и пробуксовки
-                    shot_phase += TAU * cfg.shot_freq_hz * dt;
-                    if (shot_phase > TAU) shot_phase -= TAU;
-                    float mod = 0.65f + 0.35f * std::sin(shot_phase);
-                    float sustained = std::clamp((game_high * 0.65f + game_low * 0.25f) * mod, 0.0f, 0.78f);
-                    out_rt = std::max(out_rt, sustained);
+                } else if (rt_held) {
+                    // Нажат только RT: стрельба от бедра или газ в машине
+                    if (total_rumble > 0.08f) {
+                        rumble_hold_ms += static_cast<uint64_t>(dt * 1000.0f);
+                    } else {
+                        rumble_hold_ms = 0;
+                    }
+
+                    bool fresh_press        = (rt_held_ms < 380);
+                    bool strong_event       = (total_rumble >= cfg.shift_filter_threshold) || (delta_high >= 0.22f);
+                    bool sustained_traction = (rumble_hold_ms >= cfg.shift_filter_ms) && (total_rumble >= 0.14f);
+
+                    if (fresh_press && total_rumble > 0.06f) {
+                        // Выстрел от бедра или резкий старт с пробуксовкой
+                        if (delta_high > 0.07f || delta_low > 0.10f) {
+                            float power = std::clamp(total_rumble * cfg.shot_gain, 0.25f, 1.0f);
+                            shot_pulse = Pulse::start_pulse(now, 75, power);
+                        }
+                        out_rt = std::max(out_rt, std::clamp(total_rumble * 0.55f, 0.0f, 0.70f));
+                    } else if (strong_event) {
+                        // Очередь от бедра или мощный срыв колёс
+                        if (delta_high > 0.15f || delta_low > 0.18f) {
+                            float power = std::clamp(total_rumble * cfg.shot_gain, 0.28f, 1.0f);
+                            shot_pulse = Pulse::start_pulse(now, 75, power);
+                        }
+                        shot_phase += TAU * cfg.shot_freq_hz * dt;
+                        if (shot_phase > TAU) shot_phase -= TAU;
+                        float mod = 0.65f + 0.35f * std::sin(shot_phase);
+                        out_rt = std::max(out_rt, std::clamp((game_high * 0.60f + game_low * 0.25f) * mod, 0.0f, 0.75f));
+                    } else if (sustained_traction) {
+                        // Длительная пробуксовка / грунтовка (короткие переключения передач сюда не попадают)
+                        out_rt = std::max(out_rt, std::clamp(total_rumble * 0.42f, 0.0f, 0.45f));
+                    }
+                } else {
+                    rumble_hold_ms = 0;
                 }
 
-                // 2. Сильные удары / аварии / взрывы — на оба курка (даже при зажатом газе)
-                if (delta_low > 0.25f || delta_high > 0.30f) {
-                    float power = std::clamp(total_rumble * cfg.impact_gain, 0.25f, 0.90f);
+                // -----------------------------------------------------------
+                // 2. Аварии / взрывы — на оба курка (не перебивают стрельбу из прицела)
+                // -----------------------------------------------------------
+                if (!(lt_held && rt_held) && (delta_low > 0.32f || delta_high > 0.38f)) {
+                    float power = std::clamp(total_rumble * cfg.impact_gain, 0.28f, 0.90f);
                     impact_pulse = Pulse::start_pulse(now, 180, power);
+                    virtual_speed *= 0.35f;
                 }
 
-                // 3. Левый курок (тормоз / 15 Гц ABS / отдача при стрельбе из прицела)
-                if (lt_in > cfg.abs_min_brake && game_low > 0.12f) {
+                // -----------------------------------------------------------
+                // 3. Левый курок (тормоз / 15 Гц ABS / поддержка при стрельбе)
+                // -----------------------------------------------------------
+                float abs_strength = 0.0f;
+
+                if (lt_held && !rt_held) {
+                    // Вариант A: реальная вибрация от игры (учитываем и low, и high)
+                    if (lt_in > cfg.abs_min_brake && total_rumble > 0.08f) {
+                        float scale = std::clamp(total_rumble * 2.2f, 0.45f, 1.0f);
+                        abs_strength = std::max(abs_strength, cfg.abs_gain * lt_in * scale);
+                    } else if (total_rumble > 0.05f) {
+                        float scale = std::clamp(total_rumble * 2.0f, 0.50f, 1.0f);
+                        out_lt = std::max(out_lt, cfg.brake_gain * lt_in * scale);
+                    }
+
+                    // Вариант B: плавное или резкое торможение после разгона (даже если игра шлёт 0)
+                    if (virtual_speed > 0.12f) {
+                        if (lt_in > cfg.abs_min_brake && virtual_speed > 0.30f) {
+                            abs_strength = std::max(abs_strength, 0.24f * lt_in * virtual_speed);
+                        } else {
+                            float speed_scale = std::clamp(virtual_speed * 1.4f, 0.0f, 1.0f);
+                            out_lt = std::max(out_lt, cfg.brake_gain * lt_in * speed_scale);
+                        }
+                    }
+                } else if (lt_held && rt_held && total_rumble > 0.06f) {
+                    // Лёгкая отдача в левый курок при стрельбе из прицела
+                    float scale = std::clamp(total_rumble * 1.5f, 0.30f, 1.0f);
+                    out_lt = std::max(out_lt, cfg.brake_gain * 0.8f * lt_in * scale);
+                }
+
+                if (abs_strength > 0.0f) {
                     abs_phase += TAU * cfg.abs_freq_hz * dt;
                     if (abs_phase > TAU) abs_phase -= TAU;
-                    out_lt = std::max(out_lt, cfg.abs_gain * lt_in * (0.5f + 0.5f * std::sin(abs_phase)));
-                } else if (lt_held && total_rumble > 0.06f) {
-                    float scale = std::clamp(total_rumble * 1.8f, 0.3f, 1.0f);
-                    out_lt = std::max(out_lt, cfg.brake_gain * lt_in * scale);
+                    out_lt = std::max(out_lt, abs_strength * (0.5f + 0.5f * std::sin(abs_phase)));
                 }
 
                 out_lt = std::max({ out_lt, impact_pulse.at(now) });
@@ -424,7 +481,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
         break;
     case DLL_PROCESS_DETACH:
         g_running.store(false, std::memory_order_release);
-        // При завершении процесса (lpReserved != nullptr) не ждём поток, чтобы не поймать Loader Lock deadlock
         if (lpReserved == nullptr) {
             if (g_thread) {
                 WaitForSingleObject(g_thread, 500);
