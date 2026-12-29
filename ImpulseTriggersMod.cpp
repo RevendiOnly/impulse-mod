@@ -853,4 +853,608 @@ struct VehicleEngine {
             if (!s.airborne && throttle > 0.1f && s.slip.drive > 0.0f) {
                 float even = std::clamp((s.slip.drive - 0.10f) / 0.75f, 0.0f, 1.0f);
                 float fast = 1.0f - 0.5f * eased(speed, 5.0f, 25.0f);
-                to
+                to = c.wheel_drive_gain * (0.55f * even + 0.45f * eased(s.slip.drive, 0.10f, 0.85f)) * fast;
+            }
+            if (!s.airborne && speed > c.drift_min_speed) {
+                to = std::max(to, c.wheel_side_gain * eased(s.slip.side, 0.25f, 0.75f) * std::clamp(speed / 15.0f, 0.0f, 1.0f));
+            }
+            wheel_rt = follow(wheel_rt, to, dt, 0.16f, 0.26f);
+            rt = wheel_rt;
+        } else {
+            wheel_lt = 0.0f;
+            wheel_rt = 0.0f;
+            if (!s.airborne && throttle > c.launch_min_throttle &&
+                speed >= c.launch_min_speed && speed < c.launch_max_speed && a_long > 1.0f) {
+                rt = std::max(rt, c.launch_gain * throttle * std::clamp((a_long - 1.0f) / 5.0f, 0.0f, 1.0f));
+            }
+            if (!s.airborne && speed > c.drift_min_speed && slip_deg > c.drift_min_angle) {
+                float ang = std::clamp((slip_deg - c.drift_min_angle) / std::max(35.0f - c.drift_min_angle, 1.0f), 0.0f, 1.0f);
+                rt = std::max(rt, c.drift_gain * ang * std::clamp(speed / 15.0f, 0.0f, 1.0f));
+            }
+        }
+
+        if (s.engine_health < 0.4f && throttle > 0.1f && c.damage_gain > 0.0f) {
+            damage_phase += TAU * 9.0f * dt;
+            if (damage_phase > TAU) damage_phase -= TAU;
+            rt = std::max(rt, c.damage_gain * ((0.4f - s.engine_health) / 0.4f) * throttle * (0.5f + 0.5f * std::sin(damage_phase)));
+        }
+
+        rt = std::max(rt, shift.at(s.now));
+        float both = std::max(impact.at(s.now), landing.at(s.now));
+        lt = std::max(lt, both);
+        rt = std::max(rt, both);
+
+        prev_speed = speed;
+        prev_forward = forward;
+        prev_vertical = vertical;
+        was_air = s.airborne;
+
+        out_lt = lt;
+        out_rt = rt;
+        out_bump = bump.at(s.now);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Общее атомарное состояние между потоками (скрипт <-> вывод WGI)
+// ---------------------------------------------------------------------------
+static HMODULE               g_hModule = nullptr;
+static HANDLE                g_thread  = nullptr;
+static std::atomic<bool>     g_running{ false };
+static std::atomic<bool>     g_wgi_driving{ false };
+static std::atomic<bool>     g_xinput_fired{ false };
+static std::atomic<bool>     g_script_hooked{ false };
+static std::atomic<bool>     g_script_faulted{ false };
+static std::atomic<uint64_t> g_title_base{ 0 };
+
+// От WGI к скрипту
+static std::atomic<float>    g_pad_lt{ 0.0f };
+static std::atomic<float>    g_pad_rt{ 0.0f };
+
+// От XInputSetState к WGI
+static std::atomic<float>    g_game_low{ 0.0f };
+static std::atomic<float>    g_game_high{ 0.0f };
+
+// От скрипта к WGI
+static std::atomic<bool>     g_in_play{ false };
+static std::atomic<bool>     g_in_vehicle{ false };
+static std::atomic<bool>     g_airborne{ false };
+static std::atomic<bool>     g_is_armed{ false };
+static std::atomic<bool>     g_wheels_ok{ false };
+static std::atomic<float>    g_veh_speed{ 0.0f };
+static std::atomic<float>    g_veh_lt{ 0.0f };
+static std::atomic<float>    g_veh_rt{ 0.0f };
+static std::atomic<float>    g_veh_bump{ 0.0f };
+
+// Состояние на потоке скриптов
+static VehicleEngine         g_engine{};
+static WheelDetector         g_wheels{};
+static std::atomic<uint64_t> g_last_telem_log{ 0 };
+
+// ---------------------------------------------------------------------------
+// Хук SCRIPT_UPDATE (запускается на скриптовом потоке игры после апдейта)
+// ---------------------------------------------------------------------------
+using ScriptUpdate_t = uint64_t(__fastcall*)(uint64_t, uint64_t, uint64_t, uint64_t,
+                                             uint64_t, uint64_t, uint64_t, uint64_t);
+static ScriptUpdate_t g_orig_ScriptUpdate = nullptr;
+
+static void ScriptTickInternal() {
+    uint64_t base = g_title_base.load(std::memory_order_acquire);
+    if (!base || !g_running.load(std::memory_order_acquire) || !g_wgi_driving.load(std::memory_order_acquire)) {
+        g_engine.Reset();
+        g_veh_lt.store(0.0f, std::memory_order_relaxed);
+        g_veh_rt.store(0.0f, std::memory_order_relaxed);
+        g_veh_bump.store(0.0f, std::memory_order_relaxed);
+        return;
+    }
+
+    if (!InPlay(base)) {
+        g_in_play.store(false, std::memory_order_relaxed);
+        g_in_vehicle.store(false, std::memory_order_relaxed);
+        g_veh_lt.store(0.0f, std::memory_order_relaxed);
+        g_veh_rt.store(0.0f, std::memory_order_relaxed);
+        g_veh_bump.store(0.0f, std::memory_order_relaxed);
+        g_engine.Reset();
+        return;
+    }
+    g_in_play.store(true, std::memory_order_relaxed);
+
+    VehicleSample sample{};
+    NativeRet ped = CallNative(base, N_PLAYER_PED_ID.rva, nullptr, 0);
+    if (ped.v[0] != 0 || ped.v[1] != 0) {
+        uint64_t veh_args[3] = { ped.v[0], ped.v[1], 0 };
+        NativeRet veh = CallNative(base, N_GET_VEHICLE_PED_IS_IN.rva, veh_args, 3);
+        if (veh.v[0] != 0 || veh.v[1] != 0) {
+            uint64_t v_args[2]  = { veh.v[0], veh.v[1] };
+            uint64_t sv_args[3] = { veh.v[0], veh.v[1], 1 };
+
+            float speed  = F32Low(CallNative(base, N_GET_ENTITY_SPEED.rva, v_args, 2).v[0]);
+            bool  air    = (CallNative(base, N_IS_ENTITY_IN_AIR.rva, v_args, 2).v[0] & 0xffULL) != 0;
+            float health = F32Low(CallNative(base, N_GET_VEHICLE_ENGINE_HEALTH.rva, v_args, 2).v[0]);
+            NativeRet lv = CallNative(base, N_GET_ENTITY_SPEED_VECTOR.rva, sv_args, 3);
+
+            float brake    = g_pad_lt.load(std::memory_order_relaxed);
+            float throttle = g_pad_rt.load(std::memory_order_relaxed);
+            uint64_t now   = now_ms();
+
+            sample.valid         = true;
+            sample.airborne      = air;
+            sample.speed         = std::isfinite(speed) ? speed : 0.0f;
+            sample.local[0]      = F32Low(lv.v[0]);
+            sample.local[1]      = F32Low(lv.v[0] >> 32);
+            sample.local[2]      = F32Low(lv.v[1]);
+            sample.engine_health = (health > 1.0f) ? (health / 1000.0f) : health;
+            sample.throttle      = throttle;
+            sample.brake         = brake;
+            sample.now           = now;
+            sample.slip          = g_wheels.Read(base, throttle, brake, now);
+        }
+    }
+
+    g_in_vehicle.store(sample.valid, std::memory_order_relaxed);
+    g_airborne.store(sample.airborne, std::memory_order_relaxed);
+    g_veh_speed.store(sample.speed, std::memory_order_relaxed);
+    g_wheels_ok.store(sample.slip.valid, std::memory_order_relaxed);
+
+    if (!sample.valid) {
+        g_is_armed.store(IsPlayerArmed(base), std::memory_order_relaxed);
+    } else {
+        g_is_armed.store(false, std::memory_order_relaxed);
+    }
+
+    float lt = 0.0f, rt = 0.0f, bump = 0.0f;
+    g_engine.Update(sample, g_cfg, lt, rt, bump);
+    g_veh_lt.store(lt, std::memory_order_relaxed);
+    g_veh_rt.store(rt, std::memory_order_relaxed);
+    g_veh_bump.store(bump, std::memory_order_relaxed);
+
+    if (g_cfg.log_telemetry) {
+        uint64_t now = now_ms();
+        uint64_t prev_log = g_last_telem_log.load(std::memory_order_relaxed);
+        if (now >= prev_log + 1000 && g_last_telem_log.compare_exchange_weak(prev_log, now)) {
+            LogFmt("TELEM veh=%d air=%d spd=%.1f wheels=%d(d=%.2f b=%.2f s=%.2f) armed=%d out=(%.2f,%.2f) bump=%.2f",
+                sample.valid ? 1 : 0, sample.airborne ? 1 : 0, sample.speed,
+                sample.slip.valid ? 1 : 0, sample.slip.drive, sample.slip.brake, sample.slip.side,
+                g_is_armed.load(std::memory_order_relaxed) ? 1 : 0, lt, rt, bump);
+        }
+    }
+}
+
+static void ScriptTickSEH() {
+    __try {
+        ScriptTickInternal();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        g_script_faulted.store(true, std::memory_order_release);
+    }
+}
+
+static uint64_t __fastcall Hooked_ScriptUpdate(uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+                                               uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8) {
+    uint64_t ret = g_orig_ScriptUpdate(a1, a2, a3, a4, a5, a6, a7, a8);
+    static thread_local bool in_tick = false;
+    if (!in_tick && !g_script_faulted.load(std::memory_order_relaxed)) {
+        in_tick = true;
+        ScriptTickSEH();
+        in_tick = false;
+    }
+    return ret;
+}
+
+static bool TryFindAndHookTitleImage() {
+    if (g_script_hooked.load(std::memory_order_acquire)) return true;
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) return false;
+
+    uint64_t found_base = 0;
+    uint64_t found_size = 0;
+    std::string found_name;
+
+    MODULEENTRY32W me{};
+    me.dwSize = sizeof(me);
+    if (Module32FirstW(snap, &me)) {
+        do {
+            if (me.modBaseSize < 0x05000000U) continue;
+            uint64_t base = reinterpret_cast<uint64_t>(me.modBaseAddr);
+            uint64_t size = static_cast<uint64_t>(me.modBaseSize);
+
+            uint8_t pro[12]{};
+            if (!ReadMem(base + RVA_SCRIPT_UPDATE, pro, sizeof(pro))) continue;
+            if (memcmp(pro, UPDATE_ALL_PROLOGUE, sizeof(UPDATE_ALL_PROLOGUE)) != 0) continue;
+
+            bool all_ok = true;
+            for (const auto& n : ALL_NATIVES) {
+                uint64_t h = 0;
+                if (!StubHash(base, size, base + n.rva, h) || h != n.hash) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) {
+                found_base = base;
+                found_size = size;
+                for (const wchar_t* p = me.szModule; *p; ++p) {
+                    found_name.push_back(*p < 128 ? static_cast<char>(*p) : '?');
+                }
+                break;
+            }
+        } while (Module32NextW(snap, &me));
+    }
+    CloseHandle(snap);
+
+    if (!found_base) return false;
+
+    g_title_base.store(found_base, std::memory_order_release);
+    void* target = reinterpret_cast<void*>(found_base + RVA_SCRIPT_UPDATE);
+    MH_STATUS st = MH_CreateHook(target, reinterpret_cast<void*>(Hooked_ScriptUpdate),
+                                 reinterpret_cast<void**>(&g_orig_ScriptUpdate));
+    if (st != MH_OK) {
+        LogFmt("SCRIPT_UPDATE MH_CreateHook failed: %d", static_cast<int>(st));
+        return false;
+    }
+    st = MH_EnableHook(target);
+    if (st != MH_OK) {
+        LogFmt("SCRIPT_UPDATE MH_EnableHook failed: %d", static_cast<int>(st));
+        return false;
+    }
+
+    g_script_hooked.store(true, std::memory_order_release);
+    LogFmt("SUCCESS: Telemetry active on %s (base=0x%016llX, size=0x%llX, 6/6 natives verified)",
+           found_name.c_str(), static_cast<unsigned long long>(found_base),
+           static_cast<unsigned long long>(found_size));
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// MinHook-трамплины для XInputSetState
+// ---------------------------------------------------------------------------
+using XInputSetState_t = DWORD(WINAPI*)(DWORD, XINPUT_VIBRATION*);
+
+static constexpr int    MAX_HOOKS = 4;
+static void*            g_hooked_targets[MAX_HOOKS]{};
+static XInputSetState_t g_orig_funcs[MAX_HOOKS]{};
+static int              g_hook_count = 0;
+
+static DWORD HandleXInputSetState(int idx, DWORD dwUserIndex, XINPUT_VIBRATION* pVibration) {
+    if (dwUserIndex == 0 && pVibration) {
+        float low  = std::clamp(static_cast<float>(pVibration->wLeftMotorSpeed) / 65535.0f, 0.0f, 1.0f);
+        float high = std::clamp(static_cast<float>(pVibration->wRightMotorSpeed) / 65535.0f, 0.0f, 1.0f);
+
+        g_game_low.store(low, std::memory_order_relaxed);
+        g_game_high.store(high, std::memory_order_relaxed);
+
+        if (!g_xinput_fired.exchange(true, std::memory_order_acq_rel)) {
+            LogFmt("SUCCESS: XInputSetState[%d] active", idx);
+        }
+        if (g_wgi_driving.load(std::memory_order_acquire)) {
+            return ERROR_SUCCESS;
+        }
+    }
+    auto orig = g_orig_funcs[idx];
+    return orig ? orig(dwUserIndex, pVibration) : ERROR_DEVICE_NOT_CONNECTED;
+}
+
+static DWORD WINAPI Hooked_XInput_0(DWORD u, XINPUT_VIBRATION* v) { return HandleXInputSetState(0, u, v); }
+static DWORD WINAPI Hooked_XInput_1(DWORD u, XINPUT_VIBRATION* v) { return HandleXInputSetState(1, u, v); }
+static DWORD WINAPI Hooked_XInput_2(DWORD u, XINPUT_VIBRATION* v) { return HandleXInputSetState(2, u, v); }
+static DWORD WINAPI Hooked_XInput_3(DWORD u, XINPUT_VIBRATION* v) { return HandleXInputSetState(3, u, v); }
+
+static void* const g_detours[MAX_HOOKS] = {
+    reinterpret_cast<void*>(Hooked_XInput_0),
+    reinterpret_cast<void*>(Hooked_XInput_1),
+    reinterpret_cast<void*>(Hooked_XInput_2),
+    reinterpret_cast<void*>(Hooked_XInput_3),
+};
+
+static bool AlreadyHooked(void* fn) {
+    for (int i = 0; i < g_hook_count; ++i) {
+        if (g_hooked_targets[i] == fn) return true;
+    }
+    return false;
+}
+
+static void HookAllXInputDlls() {
+    const char* dlls[] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll", "XInputUap.dll" };
+    for (const char* name : dlls) {
+        if (g_hook_count >= MAX_HOOKS) break;
+        HMODULE mod = GetModuleHandleA(name);
+        if (!mod) continue;
+
+        void* fn = reinterpret_cast<void*>(GetProcAddress(mod, "XInputSetState"));
+        if (!fn || AlreadyHooked(fn)) continue;
+
+        int slot = g_hook_count;
+        if (MH_CreateHook(fn, g_detours[slot], reinterpret_cast<void**>(&g_orig_funcs[slot])) == MH_OK &&
+            MH_EnableHook(fn) == MH_OK) {
+            g_hooked_targets[slot] = fn;
+            g_hook_count++;
+            LogFmt("Hooked XInputSetState in %s (slot %d)", name, slot);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Главный цикл вывода на геймпад (~83 Гц, шаг 12 мс)
+// ---------------------------------------------------------------------------
+static void ImpulseLoop() {
+    ResetLogFile();
+    LoadOrCreateIni();
+
+    bool com_ok = false;
+    try {
+        init_apartment(apartment_type::multi_threaded);
+        com_ok = true;
+    } catch (...) {}
+
+    MH_STATUS mh = MH_Initialize();
+    LogFmt("MH_Initialize status=%d", static_cast<int>(mh));
+    HookAllXInputDlls();
+
+    Gamepad pad{ nullptr };
+
+    float    prev_low        = 0.0f;
+    float    prev_high       = 0.0f;
+    float    shot_phase      = 0.0f;
+    float    grain_phase     = 0.0f;
+    float    surface_smooth  = 0.0f;
+    bool     was_aiming      = false;
+    uint64_t high_hold_ms    = 0;
+
+    Pulse aim_pulse{};
+    Pulse shot_pulse{};
+    Pulse foot_impact_pulse{};
+
+    uint64_t prev_ms        = now_ms();
+    uint64_t last_pad_check = 0;
+    uint64_t last_scan      = 0;
+    bool     logged_pad     = false;
+    bool     logged_fault   = false;
+    bool     logged_wheels  = false;
+
+    while (g_running.load(std::memory_order_acquire)) {
+        uint64_t now = now_ms();
+        float dt = (now > prev_ms) ? (static_cast<float>(now - prev_ms) / 1000.0f) : 0.012f;
+        if (dt <= 0.0001f || dt > 0.15f) dt = 0.012f;
+        prev_ms = now;
+
+        if (g_script_faulted.load(std::memory_order_relaxed) && !logged_fault) {
+            logged_fault = true;
+            LogFmt("WARNING: Exception caught in script tick; disabled script telemetry for safety.");
+        }
+        if (g_wheels_ok.load(std::memory_order_relaxed) && !logged_wheels) {
+            logged_wheels = true;
+            LogFmt("SUCCESS: Live wheel slip telemetry active (wheels.rs)");
+        }
+
+        // Раз в секунду ищем XInput и образ игры, пока оба не подключены
+        if (now - last_scan >= 1000) {
+            last_scan = now;
+            if (!g_xinput_fired.load(std::memory_order_relaxed)) {
+                HookAllXInputDlls();
+            }
+            if (!g_script_hooked.load(std::memory_order_relaxed)) {
+                TryFindAndHookTitleImage();
+            }
+        }
+
+        // Раз в 2 секунды проверяем наличие ровно 1 Xbox геймпада в WGI
+        if (now - last_pad_check >= 2000 || !logged_pad) {
+            last_pad_check = now;
+            try {
+                auto pads = Gamepad::Gamepads();
+                uint32_t count = pads.Size();
+                if (count == 1) {
+                    pad = pads.GetAt(0);
+                    if (!g_wgi_driving.exchange(true, std::memory_order_acq_rel) || !logged_pad) {
+                        LogFmt("WGI gamepad active (count=1)");
+                    }
+                } else {
+                    pad = nullptr;
+                    if (g_wgi_driving.exchange(false, std::memory_order_acq_rel) || !logged_pad) {
+                        LogFmt("WGI waiting for 1 gamepad (current count=%u)", count);
+                    }
+                }
+                logged_pad = true;
+            } catch (...) {
+                pad = nullptr;
+                g_wgi_driving.store(false, std::memory_order_release);
+            }
+        }
+
+        if (pad && g_xinput_fired.load(std::memory_order_acquire)) {
+            try {
+                auto reading = pad.GetCurrentReading();
+
+                float lt_in = static_cast<float>(reading.LeftTrigger);
+                float rt_in = static_cast<float>(reading.RightTrigger);
+                g_pad_lt.store(lt_in, std::memory_order_relaxed);
+                g_pad_rt.store(rt_in, std::memory_order_relaxed);
+
+                float game_low     = g_game_low.load(std::memory_order_relaxed);
+                float game_high    = g_game_high.load(std::memory_order_relaxed);
+                float total_rumble = std::max(game_low, game_high);
+                float delta_low    = std::max(0.0f, game_low - prev_low);
+                float delta_high   = std::max(0.0f, game_high - prev_high);
+
+                float out_lt = 0.0f;
+                float out_rt = 0.0f;
+
+                bool script_ok = g_script_hooked.load(std::memory_order_acquire) &&
+                                 !g_script_faulted.load(std::memory_order_relaxed);
+
+                if (script_ok) {
+                    bool in_play = g_in_play.load(std::memory_order_relaxed);
+                    bool in_veh  = g_in_vehicle.load(std::memory_order_relaxed);
+
+                    if (!in_play) {
+                        // Меню / пауза — курки полностью молчат
+                        was_aiming = false;
+                        high_hold_ms = 0;
+                        surface_smooth = 0.0f;
+                    } else if (in_veh) {
+                        // ---------------------------------------------------
+                        // В МАШИНЕ: физика колёс + слой поверхности Forza
+                        // ---------------------------------------------------
+                        was_aiming = false;
+                        out_lt = g_veh_lt.load(std::memory_order_relaxed);
+                        out_rt = g_veh_rt.load(std::memory_order_relaxed);
+
+                        bool  air   = g_airborne.load(std::memory_order_relaxed);
+                        float speed = g_veh_speed.load(std::memory_order_relaxed);
+                        float bump  = g_veh_bump.load(std::memory_order_relaxed);
+
+                        float surface_lvl = 0.0f;
+                        if (!air && speed > 1.5f) {
+                            float spd_k = eased(speed, 1.5f, 12.0f);
+
+                            // 1) Кочки / поребрики / стыки (game_low мгновенно + вертикальный толчок)
+                            float low_bump = 0.0f;
+                            if (game_low > 0.035f && g_cfg.surface_bump_gain > 0.0f) {
+                                low_bump = g_cfg.surface_bump_gain * std::clamp(game_low * 1.15f, 0.0f, 1.0f) * spd_k;
+                            }
+                            surface_lvl = std::max(low_bump, bump);
+
+                            // 2) Шероховатость покрытия: гравий, грунт, трава, ребристые полосы
+                            if (game_high > 0.04f) {
+                                high_hold_ms += static_cast<uint64_t>(dt * 1000.0f);
+                            } else {
+                                high_hold_ms = 0;
+                            }
+
+                            // Короткие толчки КПП (low=0, high < 150 мс) отсекаются;
+                            // длительный гравий/грунт и поребрики (с low) проходят сразу
+                            bool is_surface_grain = (high_hold_ms >= 150) || (game_high > 0.04f && game_low > 0.035f);
+                            float grain_target = 0.0f;
+                            if (is_surface_grain && g_cfg.surface_grain_gain > 0.0f) {
+                                float freq = std::clamp(12.0f + speed * 0.45f, 12.0f, 26.0f);
+                                grain_phase += TAU * freq * dt;
+                                if (grain_phase > TAU) grain_phase -= TAU;
+                                float texture_mod = 0.72f + 0.28f * std::sin(grain_phase);
+                                grain_target = g_cfg.surface_grain_gain * std::clamp(game_high * 1.25f, 0.0f, 1.0f) * spd_k * texture_mod;
+                            }
+                            surface_smooth = follow(surface_smooth, grain_target, dt, 0.05f, 0.14f);
+                            surface_lvl = std::max(surface_lvl, surface_smooth);
+                        } else {
+                            high_hold_ms = 0;
+                            surface_smooth = follow(surface_smooth, 0.0f, dt, 0.05f, 0.08f);
+                        }
+
+                        out_lt = std::max(out_lt, surface_lvl);
+                        out_rt = std::max(out_rt, surface_lvl);
+                    } else {
+                        // ---------------------------------------------------
+                        // ПЕШКОМ: прицеливание (только с оружием) + стрельба
+                        // ---------------------------------------------------
+                        high_hold_ms = 0;
+                        surface_smooth = 0.0f;
+
+                        bool armed   = g_is_armed.load(std::memory_order_relaxed);
+                        bool lt_held = lt_in > 0.20f;
+                        bool rt_held = rt_in > 0.20f;
+
+                        // Мягкий щелчок входа в прицел (только если в руках оружие)
+                        if (armed && lt_held && !was_aiming && g_cfg.aim_click_gain > 0.0f) {
+                            aim_pulse = Pulse::start_pulse(now, 38, g_cfg.aim_click_gain);
+                        }
+                        was_aiming = (armed && lt_held);
+
+                        // Стрельба (одиночные + очереди)
+                        if (rt_held && total_rumble > 0.04f) {
+                            if (delta_high > 0.05f || delta_low > 0.08f) {
+                                float power = std::clamp(total_rumble * g_cfg.shot_gain, 0.25f, 1.0f);
+                                shot_pulse = Pulse::start_pulse(now, 75, power);
+                            }
+                            shot_phase += TAU * g_cfg.shot_freq_hz * dt;
+                            if (shot_phase > TAU) shot_phase -= TAU;
+                            float mod = 0.65f + 0.35f * std::sin(shot_phase);
+                            float sustained = std::clamp((game_high * 0.65f + game_low * 0.25f) * mod, 0.0f, 0.78f);
+                            out_rt = std::max(out_rt, sustained);
+
+                            if (lt_held) {
+                                // Лёгкий ответ в левый курок при стрельбе из прицела
+                                out_lt = std::max(out_lt, std::clamp(total_rumble * 0.16f, 0.0f, 0.18f));
+                            }
+                        }
+
+                        // Взрывы / сильные удары рядом с персонажем
+                        if (!rt_held && (delta_low > 0.32f || delta_high > 0.38f)) {
+                            float power = std::clamp(total_rumble * g_cfg.impact_gain, 0.25f, 0.85f);
+                            foot_impact_pulse = Pulse::start_pulse(now, 160, power);
+                        }
+
+                        out_lt = std::max({ out_lt, aim_pulse.at(now), foot_impact_pulse.at(now) });
+                        out_rt = std::max({ out_rt, shot_pulse.at(now), foot_impact_pulse.at(now) });
+                    }
+                } else {
+                    // Резервный режим, пока SCRIPT_UPDATE ещё не подцепился
+                    if (rt_in > 0.20f && total_rumble > 0.06f && (delta_high > 0.06f || delta_low > 0.10f)) {
+                        shot_pulse = Pulse::start_pulse(now, 75, std::clamp(total_rumble * g_cfg.shot_gain, 0.25f, 1.0f));
+                    }
+                    out_rt = shot_pulse.at(now);
+                }
+
+                GamepadVibration vib{};
+                vib.LeftMotor    = game_low;
+                vib.RightMotor   = game_high;
+                vib.LeftTrigger  = shape(out_lt, g_cfg);
+                vib.RightTrigger = shape(out_rt, g_cfg);
+                pad.Vibration(vib);
+
+                prev_low  = game_low;
+                prev_high = game_high;
+            } catch (...) {
+                pad = nullptr;
+                g_wgi_driving.store(false, std::memory_order_release);
+            }
+        }
+
+        Sleep(12);
+    }
+
+    if (pad && g_xinput_fired.load(std::memory_order_relaxed)) {
+        try {
+            GamepadVibration zero{};
+            pad.Vibration(zero);
+        } catch (...) {}
+    }
+
+    MH_DisableHook(MH_ALL_HOOKS);
+    MH_Uninitialize();
+    if (com_ok) {
+        uninit_apartment();
+    }
+}
+
+static DWORD WINAPI WorkerThread(LPVOID) {
+    ImpulseLoop();
+    return 0;
+}
+
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
+    switch (reason) {
+    case DLL_PROCESS_ATTACH:
+        g_hModule = hModule;
+        DisableThreadLibraryCalls(hModule);
+        InitializeCriticalSection(&g_log_cs);
+        g_log_cs_init = true;
+        InitPaths(hModule);
+        g_running.store(true, std::memory_order_release);
+        g_thread = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
+        break;
+    case DLL_PROCESS_DETACH:
+        g_running.store(false, std::memory_order_release);
+        if (lpReserved == nullptr) {
+            if (g_thread) {
+                WaitForSingleObject(g_thread, 500);
+                CloseHandle(g_thread);
+                g_thread = nullptr;
+            }
+            if (g_log_cs_init) {
+                DeleteCriticalSection(&g_log_cs);
+                g_log_cs_init = false;
+            }
+        }
+        break;
+    }
+    return TRUE;
+}
